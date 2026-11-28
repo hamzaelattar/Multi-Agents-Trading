@@ -19,3 +19,54 @@ def configurer_mlflow():
 
     # Créer l'expérience si elle n'existe pas
     mlflow.set_experiment(EXPERIENCE)
+
+
+
+def enregistrer_version_dvc(chemin_csv):
+    import hashlib
+    import yaml
+
+    csv = Path(chemin_csv).resolve()
+    fichier_dvc = Path(str(csv) + ".dvc")
+
+    if not csv.is_file():
+        raise FileNotFoundError(f"Dataset introuvable : {csv}")
+
+    if not fichier_dvc.is_file():
+        raise FileNotFoundError(
+            f"Fichier DVC introuvable : {fichier_dvc}"
+        )
+
+    # Lire les métadonnées DVC
+    with open(fichier_dvc, encoding="utf-8") as fichier:
+        metadata = yaml.safe_load(fichier)
+
+    sortie = metadata["outs"][0]
+    version_dvc = sortie["md5"]
+
+    # Vérifier que le CSV correspond réellement à cette version
+    empreinte = hashlib.md5()
+
+    with open(csv, "rb") as fichier:
+        for bloc in iter(lambda: fichier.read(8 * 1024 * 1024), b""):
+            empreinte.update(bloc)
+
+    if (
+        empreinte.hexdigest() != version_dvc
+        or csv.stat().st_size != sortie["size"]
+    ):
+        raise ValueError(
+            "Le dataset ne correspond plus à sa version DVC. "
+            "Vérifie les modifications avant de lancer dvc add."
+        )
+
+    # Enregistrer la version dans le run MLflow actif
+    mlflow.log_param("dataset_dvc_md5", version_dvc)
+    mlflow.log_param("dataset_dvc_size", sortie["size"])
+    mlflow.log_artifact(
+        str(fichier_dvc),
+        artifact_path="dataset_dvc"
+    )
+
+    print(f"Version DVC enregistrée dans MLflow : {version_dvc}")
+    return version_dvc

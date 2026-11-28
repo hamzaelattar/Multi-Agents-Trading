@@ -15,7 +15,7 @@ FICHIER_POIDS = Path(__file__).with_name("alstmppo.pt")
 def main():
 
     parser = argparse.ArgumentParser(
-        description="Entraîner le modèle ALSTM-PPO avec MLflow."
+        description="Entraîner le modèle ALSTM-PPO avec MLflow et DVC."
     )
 
     parser.add_argument(
@@ -43,11 +43,27 @@ def main():
         default=FICHIER_POIDS
     )
 
-    # Reprendre depuis le dernier checkpoint
+    # Reprendre depuis un checkpoint
     parser.add_argument(
         "--resume",
         action="store_true",
-        help="Reprendre depuis le dernier checkpoint sauvegardé"
+        help="Reprendre depuis le checkpoint sauvegardé"
+    )
+
+    # NOUVEAU : choisir le checkpoint
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        help="Chemin du checkpoint PPO"
+    )
+
+    # NOUVEAU : limiter les updates pour les tests
+    parser.add_argument(
+        "--max-updates",
+        type=int,
+        default=None,
+        help="Nombre total maximal d'updates PPO"
     )
 
     args = parser.parse_args()
@@ -57,14 +73,20 @@ def main():
             "--epochs et --rollout-steps doivent être positifs."
         )
 
+    if args.max_updates is not None and args.max_updates < 1:
+        parser.error(
+            "--max-updates doit être positif."
+        )
+
     if not args.csv.is_file():
         parser.error(
             f"Fichier CSV introuvable : {args.csv}"
         )
 
-    # 1. Charger les bougies et réserver les 20 % les plus récentes pour le test
+    # 1. Charger les données
     features, opens, closes = charger_donnees(args.csv)
 
+    # 2. Réserver les 20 % les plus récentes pour le test
     debut_test = len(features) * 80 // 100
 
     if debut_test < 51:
@@ -77,34 +99,36 @@ def main():
         f"{len(features) - debut_test} pour le test."
     )
 
-    # 2. Créer l'environnement avec les bougies d'entraînement
+    # 3. Créer l'environnement d'entraînement
     env = TradingEnv(
         features[:debut_test],
         opens[:debut_test],
         closes[:debut_test]
     )
 
-    # 3. Choisir CPU ou GPU
+    # 4. Choisir CPU ou GPU
     device = torch.device(
         "cuda" if torch.cuda.is_available() else "cpu"
     )
 
     print(f"Appareil utilisé : {device}")
 
-    # 4. Créer le modèle ALSTM + Attention + DeepSets + PPO
+    # 5. Créer le modèle
     model = ALSTM_PPO().to(device)
 
-    # 5. Lancer l'entraînement avec MLflow et checkpoints
+    # 6. Lancer PPO avec MLflow, DVC et checkpoints
     model = train_ppo(
         model,
         env,
         epochs=args.epochs,
         rollout_steps=args.rollout_steps,
         resume=args.resume,
-        csv_path=args.csv
+        csv_path=args.csv,
+        checkpoint_path=args.checkpoint,
+        max_updates=args.max_updates
     )
 
-    # 6. Sauvegarder les poids et l'indice de la première bougie de test
+    # 7. Sauvegarder les poids du modèle
     args.sortie.parent.mkdir(
         parents=True,
         exist_ok=True

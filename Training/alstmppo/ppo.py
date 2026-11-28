@@ -10,6 +10,7 @@ from tempfile import NamedTemporaryFile
 import mlflow
 
 from ..suivi_mlflow import configurer_mlflow
+from ..suivi_mlflow import configurer_mlflow, enregistrer_version_dvc
 
 from ..buffer import Buffer
 
@@ -175,9 +176,9 @@ def update_ppo(model, optimizer, buffer, advantages, returns,
 
 
 
-
 def train_ppo(model, env, epochs=1, rollout_steps=512,
-              resume=False, csv_path=None):
+              resume=False, csv_path=None,
+              checkpoint_path=None, max_updates=None):
 
     device = next(model.parameters()).device
 
@@ -188,12 +189,18 @@ def train_ppo(model, env, epochs=1, rollout_steps=512,
     buffer = Buffer()
     update = 0
 
-    # 0. Chemin du checkpoint
+    # 0. Checkpoint de test séparé, sans toucher au checkpoint V1
     chemin = (
-        Path(__file__).resolve().parent
-        / "checkpoints"
-        / "dernier.pt"
+        Path(checkpoint_path)
+        if checkpoint_path is not None
+        else Path(__file__).resolve().parent / "checkpoints" / "dernier.pt"
     )
+
+    if csv_path is None:
+        raise ValueError("csv_path est obligatoire pour vérifier DVC.")
+
+    if max_updates is not None and max_updates < 1:
+        raise ValueError("max_updates doit être positif.")
 
     start_passage = 0
     reprendre_episode = False
@@ -267,13 +274,7 @@ def train_ppo(model, env, epochs=1, rollout_steps=512,
             f"{start_passage + 1 if reprendre_episode else start_passage}"
         )
 
-    # Vérifier si tous les passages sont déjà terminés
-    if start_passage >= epochs:
-
-        print("Entraînement déjà terminé.")
-        return model
-
-    # 0.2 Configurer MLflow
+    # 0.3 Configurer MLflow
     configurer_mlflow()
 
     # Reprendre le même run MLflow si disponible
@@ -312,12 +313,47 @@ def train_ppo(model, env, epochs=1, rollout_steps=512,
             "device": str(device)
         })
 
-    # Le contexte ferme le run normalement à la fin
+    # Le contexte ferme le run à la fin
     with run_mlflow as run:
 
         id_mlflow = run.info.run_id
 
         print(f"MLflow Run ID : {id_mlflow}")
+
+        # 0.4 Vérifier le CSV et enregistrer sa version DVC
+        version_dvc = enregistrer_version_dvc(csv_path)
+
+        # 0.5 Vérifier le dataset lors d'une reprise
+        if resume and checkpoint is not None:
+
+            version_checkpoint = checkpoint.get(
+                "dataset_dvc_md5"
+            )
+
+            if version_checkpoint is None:
+                raise ValueError(
+                    "Checkpoint sans version DVC. Reprise refusée. "
+                    "Utilise un nouveau checkpoint de test."
+                )
+
+            if version_checkpoint != version_dvc:
+
+                raise ValueError(
+                    "Le dataset a changé depuis le checkpoint. "
+                    f"Version attendue : {version_checkpoint}. "
+                    f"Version actuelle : {version_dvc}. "
+                    "Reprise refusée."
+                )
+
+        # Vérifier DVC AVANT de conclure que l'entraînement est fini
+        if start_passage >= epochs:
+            print("Entraînement déjà terminé (DVC vérifié).")
+            return model
+
+        # max_updates est un total, y compris après --resume
+        if max_updates is not None and update >= max_updates:
+            print(f"Limite de {max_updates} updates déjà atteinte.")
+            return model
 
         # 1. Parcourir les données chronologiquement
         for passage in range(start_passage, epochs):
@@ -342,7 +378,9 @@ def train_ppo(model, env, epochs=1, rollout_steps=512,
                 for step in range(rollout_steps):
 
                     window_device = window.to(device)
+
                     portfolio_device = portfolio.to(device)
+
                     positions_device = [
                         p.to(device) for p in positions
                     ]
@@ -384,14 +422,17 @@ def train_ppo(model, env, epochs=1, rollout_steps=512,
                 with torch.no_grad():
 
                     if done:
+
                         last_value = 0.0
 
                     else:
+
                         _, _, next_value = model(
                             window.to(device),
                             portfolio.to(device),
                             [p.to(device) for p in positions]
                         )
+
                         last_value = next_value.item()
 
                 # 4. Calculer GAE une seule fois
@@ -426,6 +467,7 @@ def train_ppo(model, env, epochs=1, rollout_steps=512,
                 mlflow.log_metrics({
 
                     "train_actor_loss": float(actor_loss),
+
                     "train_critic_loss": float(critic_loss),
 
                     "train_reward_moyen": float(reward_moyen),
@@ -459,13 +501,20 @@ def train_ppo(model, env, epochs=1, rollout_steps=512,
 
                 # 7. Préparer le checkpoint
                 checkpoint = {
+
                     "model_state_dict": model.state_dict(),
+
                     "optimizer_state_dict": optimizer.state_dict(),
 
                     # Progression de l'entraînement
                     "update": update,
-                    "passage": passage + 1 if done else passage,
+
+                    "passage": (
+                        passage + 1 if done else passage
+                    ),
+
                     "done": done,
+
                     "env_t": env.t,
 
                     # Portefeuille et positions ouvertes
@@ -473,16 +522,24 @@ def train_ppo(model, env, epochs=1, rollout_steps=512,
 
                     # Vérification du découpage
                     "env_start": env.start,
+
                     "env_end": env.end,
+
                     "data_length": len(env.features),
 
-                    # Identifiant MLflow pour la reprise
+                    # Identifiant MLflow
                     "mlflow_run_id": id_mlflow,
+
+                    # Version exacte du dataset DVC
+                    "dataset_dvc_md5": version_dvc,
 
                     # États aléatoires
                     "python_rng_state": random.getstate(),
+
                     "numpy_rng_state": np.random.get_state(),
+
                     "torch_rng_state": torch.get_rng_state(),
+
                     "cuda_rng_state_all": (
                         torch.cuda.get_rng_state_all()
                         if torch.cuda.is_available()
@@ -501,15 +558,18 @@ def train_ppo(model, env, epochs=1, rollout_steps=512,
                     suffix=".tmp",
                     delete=False
                 ) as fichier:
+
                     temporaire = Path(fichier.name)
 
                 try:
+
                     torch.save(checkpoint, temporaire)
 
                     # Remplacer le dernier checkpoint valide
                     temporaire.replace(chemin)
 
                 finally:
+
                     temporaire.unlink(missing_ok=True)
 
                 # 9. Afficher la progression
@@ -525,7 +585,9 @@ def train_ppo(model, env, epochs=1, rollout_steps=512,
                     f"MLflow enregistré"
                 )
 
+                # Arrêt contrôlé APRÈS la sauvegarde du checkpoint
+                if max_updates is not None and update >= max_updates:
+                    print(f"Arrêt du test après {update} updates.")
+                    return model
+
     return model
-
-
-
