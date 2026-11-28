@@ -1,3 +1,4 @@
+
 # Python
 __pycache__/
 *.py[cod]
@@ -7,15 +8,13 @@ __pycache__/
 
 # Environnements locaux
 .venv/
-mlruns/
-
 venv/
 .env
 .env.*
 !.env.example
 
-
 # MLflow
+mlruns/
 mlflow.db
 mlflow.db-*
 mlartifacts/
@@ -28,3 +27,11 @@ Training/alstmppo/checkpoints/
 
 # Résultats des backtests
 Training/backtest*.csv
+
+# Données et sorties locales
+/data/*
+!/data/README.md
+/.profilage_temp/
+
+# Sorties historiques
+/runs/

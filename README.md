@@ -1,4 +1,4 @@
-# Multi-Agent-Tradign
+# Multi-Agents-Trading
 
 ## Description du projet
 
@@ -6,6 +6,18 @@ Multi-Agents-Trading est un projet de trading automatisé conçu pour intervenir
 
 Le système combine ces analyses pour décider quand ouvrir, ajuster ou fermer une position. En conditions réelles, un module d’exécution transmet les ordres au courtier.
 
+
+## Organisation du projet
+
+Ouvrir `Multi-Agents-Trading` dans VS Code. Cette racine contient les trois dossiers métier.
+
+| Dossier | Responsabilité |
+| --- | --- |
+| [data/](data/) | Sources originales, extractions récupérées, datasets générés et traces des exécutions. |
+| [pipelinebigdata/](pipelinebigdata/) | Collecte et audit Bronze, nettoyage Silver, calcul des variables Gold et préparation des datasets. |
+| [training/](training/) | Entraînement des modèles, enregistrement des métriques et des poids. |
+
+Le pipeline XAUUSD lit les sources historiques et écrit ses datasets Parquet dans `data/pipeline_runs/<execution>/datasets/spark_xauusd/`. Les scripts d’entraînement actuels utilisent un CSV Binance XAUUSDT M1 de 35 colonnes. Le raccordement des datasets Parquet XAUUSD aux modèles reste à implémenter et à valider.
 
 ## 1. Données de marché obligatoires
 
