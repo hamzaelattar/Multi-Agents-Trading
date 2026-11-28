@@ -1,3 +1,4 @@
+
 # Python
 __pycache__/
 *.py[cod]
@@ -11,6 +12,21 @@ venv/
 .env
 .env.*
 !.env.example
+
+# MLflow
+mlruns/
+mlflow.db
+mlflow.db-*
+mlartifacts/
+
+# Poids des modèles PPO
+Training/*.pt
+
+# Checkpoints d'entraînement
+Training/alstmppo/checkpoints/
+
+# Résultats des backtests
+Training/backtest*.csv
 
 # Données et sorties locales
 /data/*
