@@ -35,3 +35,5 @@ Training/backtest*.csv
 
 # Sorties historiques
 /runs/
+
+dvc_storage/

@@ -1,36 +1,44 @@
 
-
 import argparse
 import csv
 import math
 from pathlib import Path
-import mlflow
-from .suivi_mlflow import configurer_mlflow
 
+import mlflow
 import torch
 
 from Chargeur_des_donnees.charger_donnees import (
     FICHIER_DONNEES,
     charger_donnees
 )
+
 from . import ALSTM_PPO, TradingEnv
+
+from .suivi_mlflow import (
+    configurer_mlflow,
+    enregistrer_version_dvc
+)
 
 
 FICHIER_POIDS = Path(__file__).with_name("alstmppo.pt")
-FICHIER_RESULTATS = Path(__file__).with_name("backtest_resultats.csv")
+
+FICHIER_RESULTATS = Path(__file__).with_name(
+    "backtest_resultats.csv"
+)
 
 
-def backtest(model, env, debut_test, sortie):
+def backtest(model, env, debut_test, sortie, intervalle_mlflow=500):
 
     device = next(model.parameters()).device
 
     # 1. Désactiver l'entraînement
     model.eval()
 
-    # 2. Nouveau portefeuille de 10 000 $
+    # 2. Initialiser le portefeuille
     window, portfolio, positions = env.reset()
 
     capital_initial = env.portfolio["equity"]
+
     equity_max = capital_initial
     max_drawdown = 0.0
 
@@ -39,10 +47,24 @@ def backtest(model, env, debut_test, sortie):
     achats = 0
     ventes = 0
 
-    sortie.parent.mkdir(parents=True, exist_ok=True)
+    sortie.parent.mkdir(
+        parents=True,
+        exist_ok=True
+    )
 
-    # 3. Enregistrer l'évolution du portefeuille
-    with open(sortie, "w", newline="", encoding="utf-8") as fichier:
+    # 3. Enregistrer les valeurs initiales dans MLflow
+    mlflow.log_metrics({
+        "equity_test": float(capital_initial),
+        "drawdown_test_pct": 0.0
+    }, step=0)
+
+    # 4. Créer le CSV des résultats
+    with open(
+        sortie,
+        "w",
+        newline="",
+        encoding="utf-8"
+    ) as fichier:
 
         writer = csv.writer(fichier)
 
@@ -58,46 +80,47 @@ def backtest(model, env, debut_test, sortie):
             "drawdown_pct"
         ])
 
-        # 4. Parcourir les bougies de test
+        # 5. Backtest sans modifier les poids
         with torch.inference_mode():
 
             while not done:
 
-                # Préparer les observations
                 window_device = window.to(device)
+
                 portfolio_device = portfolio.to(device)
+
                 positions_device = [
-                    p.to(device) for p in positions
+                    p.to(device)
+                    for p in positions
                 ]
 
-                # 5. Obtenir la décision du modèle final
+                # 6. Décision déterministe PPO
                 mean, std, value = model(
                     window_device,
                     portfolio_device,
                     positions_device
                 )
 
-                # Action déterministe pour le backtest
                 action = torch.tanh(mean).item()
 
                 if not math.isfinite(action):
                     raise ValueError(
-                        "Action non valide : NaN ou infini."
+                        "Action PPO invalide : NaN ou infini."
                     )
 
-                # Nombre de transactions avant l'action
+                # 7. Nombre de transactions avant l'action
                 transactions_avant = len(
                     env.portfolio["transactions"]
                 )
 
-                # 6. Exécuter l'action dans TradingEnv
+                # 8. Exécuter l'action
                 window, portfolio, positions, reward, done = env.step(
                     action
                 )
 
                 decisions += 1
 
-                # 7. Identifier la transaction réalisée
+                # 9. Détecter la transaction exécutée
                 transactions = env.portfolio["transactions"]
 
                 type_transaction = "HOLD"
@@ -112,18 +135,21 @@ def backtest(model, env, debut_test, sortie):
                     elif type_transaction == "SELL":
                         ventes += 1
 
-                # 8. Récupérer le portefeuille
+                # 10. Récupérer le portefeuille actuel
                 p = env.portfolio
 
-                equity = p["equity"]
+                equity = float(p["equity"])
 
                 if not math.isfinite(equity):
                     raise ValueError(
-                        "Equity non valide : NaN ou infini."
+                        "Equity invalide : NaN ou infini."
                     )
 
-                # 9. Calculer le drawdown
-                equity_max = max(equity_max, equity)
+                # 11. Calculer le drawdown
+                equity_max = max(
+                    equity_max,
+                    equity
+                )
 
                 drawdown = (
                     (equity_max - equity) / equity_max
@@ -134,7 +160,7 @@ def backtest(model, env, debut_test, sortie):
                     drawdown
                 )
 
-                # 10. Enregistrer cette décision
+                # 12. Enregistrer chaque décision dans le CSV
                 index_bougie = debut_test - 50 + env.t
 
                 writer.writerow([
@@ -149,15 +175,39 @@ def backtest(model, env, debut_test, sortie):
                     drawdown
                 ])
 
+                # 13. Enregistrer les courbes dans MLflow
+                # Un point toutes les 500 décisions
+                if decisions % intervalle_mlflow == 0:
+
+                    mlflow.log_metrics({
+
+                        "equity_test": equity,
+
+                        "drawdown_test_pct": drawdown
+
+                    }, step=decisions)
+
+                # 14. Afficher la progression
                 if decisions % 10000 == 0:
+
                     print(
                         f"{decisions} décisions | "
                         f"Equity : {equity:.2f} $ | "
                         f"Transactions : {achats + ventes}"
                     )
 
-    # 11. Calculer les résultats finaux
-    capital_final = env.portfolio["equity"]
+    # 15. Enregistrer la dernière décision dans MLflow
+    if decisions % intervalle_mlflow != 0:
+
+        mlflow.log_metrics({
+            "equity_test": float(env.portfolio["equity"]),
+            "drawdown_test_pct": float(drawdown)
+        }, step=decisions)
+
+    # 16. Calculer les résultats finaux
+    capital_final = float(
+        env.portfolio["equity"]
+    )
 
     rendement = (
         (capital_final / capital_initial) - 1
@@ -168,6 +218,37 @@ def backtest(model, env, debut_test, sortie):
         for t in env.portfolio["transactions"]
     )
 
+    # 17. Enregistrer les métriques finales dans MLflow
+    mlflow.log_metrics({
+
+        "capital_final": capital_final,
+
+        "rendement_pct": float(rendement),
+
+        "max_drawdown_pct": float(max_drawdown),
+
+        "nombre_achats": achats,
+
+        "nombre_ventes": ventes,
+
+        "transactions_totales": achats + ventes,
+
+        "frais_totaux": float(frais),
+
+        "decisions_totales": decisions,
+
+        "positions_ouvertes": len(
+            env.portfolio["positions"]
+        )
+    })
+
+    # 18. Enregistrer le CSV complet dans MLflow
+    mlflow.log_artifact(
+        str(sortie),
+        artifact_path="resultats_backtest"
+    )
+
+    # 19. Afficher les résultats
     print("\n========== RESULTATS BACKTEST ==========")
 
     print(f"Capital initial : {capital_initial:.2f} $")
@@ -181,38 +262,14 @@ def backtest(model, env, debut_test, sortie):
     print(f"Transactions totales : {achats + ventes}")
 
     print(f"Frais totaux : {frais:.2f} $")
-    print(f"Positions ouvertes : {len(env.portfolio['positions'])}")
+
+    print(
+        f"Positions ouvertes : "
+        f"{len(env.portfolio['positions'])}"
+    )
 
     print(f"\nRésultats enregistrés : {sortie}")
-
-
-    # 12. Enregistrer les résultats dans MLflow
-    configurer_mlflow()
-
-    with mlflow.start_run(run_name="V1_Backtest"):
-
-        mlflow.log_params({
-            "architecture": "ALSTM_Attention_DeepSets_PPO",
-            "mode": "backtest",
-            "capital_initial": capital_initial,
-            "politique": "deterministe_tanh_mean"
-        })
-
-        mlflow.log_metrics({
-            "capital_final": float(capital_final),
-            "rendement_pct": float(rendement),
-            "max_drawdown_pct": float(max_drawdown),
-            "nombre_achats": achats,
-            "nombre_ventes": ventes,
-            "transactions_totales": achats + ventes,
-            "frais_totaux": float(frais)
-        })
-
-        # Sauvegarder les résultats détaillés
-        mlflow.log_artifact(str(sortie))
-
-        print("Résultats enregistrés dans MLflow.")
-
+    print("Métriques et courbes enregistrées dans MLflow.")
 
     return env.portfolio
 
@@ -220,7 +277,7 @@ def backtest(model, env, debut_test, sortie):
 def main():
 
     parser = argparse.ArgumentParser(
-        description="Backtest du modèle ALSTM-PPO."
+        description="Backtest ALSTM-PPO avec MLflow et DVC."
     )
 
     parser.add_argument(
@@ -241,26 +298,59 @@ def main():
         default=FICHIER_RESULTATS
     )
 
+    parser.add_argument(
+        "--nom-run",
+        type=str,
+        default="ALSTM_PPO_backtest"
+    )
+
+    parser.add_argument(
+        "--intervalle-mlflow",
+        type=int,
+        default=500
+    )
+
     args = parser.parse_args()
+
+    if args.intervalle_mlflow < 1:
+        parser.error(
+            "--intervalle-mlflow doit être positif."
+        )
+
+    if not args.csv.is_file():
+        raise FileNotFoundError(
+            f"Dataset introuvable : {args.csv}"
+        )
+
+    if not args.poids.is_file():
+        raise FileNotFoundError(
+            f"Modèle introuvable : {args.poids}"
+        )
 
     # 1. Charger les données
     features, opens, closes = charger_donnees(args.csv)
 
     debut_test = len(features) * 80 // 100
 
-    # 2. Charger le modèle entraîné
+    if debut_test < 50:
+        raise ValueError(
+            "Pas assez de bougies pour l'ALSTM."
+        )
+
+    # 2. Choisir le device
     device = torch.device(
         "cuda" if torch.cuda.is_available() else "cpu"
     )
 
+    # 3. Charger les poids entraînés
     sauvegarde = torch.load(
         args.poids,
         map_location=device,
         weights_only=True
     )
 
-    # Vérifier que le découpage correspond à l'entraînement
     if sauvegarde["debut_test"] != debut_test:
+
         raise ValueError(
             "Le découpage du dataset est différent "
             "de celui utilisé pendant l'entraînement."
@@ -274,9 +364,8 @@ def main():
 
     model.eval()
 
-    # 3. Construire l'environnement de test
-    # Les 50 dernières bougies d'entraînement servent
-    # de contexte pour la première décision de test.
+    # 4. Créer l'environnement de test
+    # Les 50 bougies précédentes servent de contexte
     env = TradingEnv(
         features[debut_test - 50:],
         opens[debut_test - 50:],
@@ -284,15 +373,70 @@ def main():
     )
 
     print(f"Appareil utilisé : {device}")
-    print(f"Bougies de test : {len(features) - debut_test}")
 
-    # 4. Lancer le backtest
-    backtest(
-        model,
-        env,
-        debut_test,
-        args.sortie
+    print(
+        f"Bougies de test : "
+        f"{len(features) - debut_test}"
     )
+
+    # 5. Configurer MLflow
+    configurer_mlflow()
+
+    # 6. Créer une expérience de backtest
+    with mlflow.start_run(run_name=args.nom_run) as run:
+
+        print(f"MLflow Run ID : {run.info.run_id}")
+
+        mlflow.log_params({
+
+            "architecture": "ALSTM_Attention_DeepSets_PPO",
+
+            "mode": "backtest",
+
+            "politique": "deterministe_tanh_mean",
+
+            "capital_initial": 10000,
+
+            "dataset_csv": str(args.csv),
+
+            "modele_fichier": args.poids.name,
+
+            "bougies_test": len(features) - debut_test,
+
+            "debut_test": debut_test,
+
+            "fenetre_alstm": 50,
+
+            "intervalle_mlflow": args.intervalle_mlflow,
+
+            "device": str(device)
+        })
+
+        # 7. Vérifier le dataset DVC
+        # et enregistrer sa version exacte dans MLflow
+        version_dvc = enregistrer_version_dvc(
+            args.csv
+        )
+
+        print(f"Dataset DVC : {version_dvc}")
+
+        # 8. Enregistrer les poids du modèle
+        # comme artifact MLflow
+        mlflow.log_artifact(
+            str(args.poids),
+            artifact_path="modele"
+        )
+
+        # 9. Exécuter le backtest
+        backtest(
+            model,
+            env,
+            debut_test,
+            args.sortie,
+            intervalle_mlflow=args.intervalle_mlflow
+        )
+
+    print("\nBacktest et enregistrement MLflow terminés.")
 
 
 if __name__ == "__main__":
