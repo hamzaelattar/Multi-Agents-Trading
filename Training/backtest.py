@@ -1,6 +1,7 @@
 
 import argparse
 import csv
+import hashlib
 import math
 from pathlib import Path
 
@@ -15,16 +16,29 @@ from Chargeur_des_donnees.charger_donnees import (
 from . import ALSTM_PPO, TradingEnv
 
 from .suivi_mlflow import (
+    EXPERIENCE,
     configurer_mlflow,
     enregistrer_version_dvc
 )
 
 
-FICHIER_POIDS = Path(__file__).with_name("alstmppo.pt")
+def calculer_sha256(chemin):
+    """Identifier précisément le contenu d'un fichier."""
 
-FICHIER_RESULTATS = Path(__file__).with_name(
-    "backtest_resultats.csv"
-)
+    sha256 = hashlib.sha256()
+
+    with open(chemin, "rb") as fichier:
+        for bloc in iter(lambda: fichier.read(8 * 1024 * 1024), b""):
+            sha256.update(bloc)
+
+    return sha256.hexdigest()
+
+
+def metriques_backtest(equity, drawdown):
+    return {
+        "equity_test": float(equity),
+        "drawdown_test_pct": float(drawdown)
+    }
 
 
 def backtest(model, env, debut_test, sortie, intervalle_mlflow=500):
@@ -53,10 +67,9 @@ def backtest(model, env, debut_test, sortie, intervalle_mlflow=500):
     )
 
     # 3. Enregistrer les valeurs initiales dans MLflow
-    mlflow.log_metrics({
-        "equity_test": float(capital_initial),
-        "drawdown_test_pct": 0.0
-    }, step=0)
+    mlflow.log_metrics(
+        metriques_backtest(capital_initial, 0.0), step=0
+    )
 
     # 4. Créer le CSV des résultats
     with open(
@@ -74,7 +87,7 @@ def backtest(model, env, debut_test, sortie, intervalle_mlflow=500):
             "transaction",
             "prix_close",
             "cash",
-            "gold_quantity",
+            "gold_value",
             "equity",
             "reward",
             "drawdown_pct"
@@ -169,7 +182,7 @@ def backtest(model, env, debut_test, sortie, intervalle_mlflow=500):
                     type_transaction,
                     float(env.closes[env.t]),
                     p["cash"],
-                    p["gold_quantity"],
+                    p["gold_value"],
                     equity,
                     reward,
                     drawdown
@@ -179,13 +192,9 @@ def backtest(model, env, debut_test, sortie, intervalle_mlflow=500):
                 # Un point toutes les 500 décisions
                 if decisions % intervalle_mlflow == 0:
 
-                    mlflow.log_metrics({
-
-                        "equity_test": equity,
-
-                        "drawdown_test_pct": drawdown
-
-                    }, step=decisions)
+                    mlflow.log_metrics(
+                        metriques_backtest(equity, drawdown), step=decisions
+                    )
 
                 # 14. Afficher la progression
                 if decisions % 10000 == 0:
@@ -199,10 +208,9 @@ def backtest(model, env, debut_test, sortie, intervalle_mlflow=500):
     # 15. Enregistrer la dernière décision dans MLflow
     if decisions % intervalle_mlflow != 0:
 
-        mlflow.log_metrics({
-            "equity_test": float(env.portfolio["equity"]),
-            "drawdown_test_pct": float(drawdown)
-        }, step=decisions)
+        mlflow.log_metrics(
+            metriques_backtest(env.portfolio["equity"], drawdown), step=decisions
+        )
 
     # 16. Calculer les résultats finaux
     capital_final = float(
@@ -289,13 +297,13 @@ def main():
     parser.add_argument(
         "--poids",
         type=Path,
-        default=FICHIER_POIDS
+        required=True
     )
 
     parser.add_argument(
         "--sortie",
         type=Path,
-        default=FICHIER_RESULTATS
+        required=True
     )
 
     parser.add_argument(
@@ -363,6 +371,7 @@ def main():
     )
 
     model.eval()
+    version_modele = sauvegarde.get("portfolio_state", "V1")
 
     # 4. Créer l'environnement de test
     # Les 50 bougies précédentes servent de contexte
@@ -382,8 +391,12 @@ def main():
     # 5. Configurer MLflow
     configurer_mlflow()
 
-    # 6. Créer une expérience de backtest
-    with mlflow.start_run(run_name=args.nom_run) as run:
+    # 6. Créer un run indépendant dans l'expérience de backtest
+    client = mlflow.MlflowClient()
+    experience = client.get_experiment_by_name(EXPERIENCE)
+    nouveau_run = client.create_run(experience.experiment_id, run_name=args.nom_run)
+
+    with mlflow.start_run(run_id=nouveau_run.info.run_id) as run:
 
         print(f"MLflow Run ID : {run.info.run_id}")
 
@@ -391,11 +404,19 @@ def main():
 
             "architecture": "ALSTM_Attention_DeepSets_PPO",
 
+            "portfolio_state": "gold_value",
+
+            "modele_portfolio_state": version_modele,
+
             "mode": "backtest",
 
             "politique": "deterministe_tanh_mean",
 
             "capital_initial": 10000,
+
+            "fee": env.fee,
+
+            "slippage": env.slippage,
 
             "dataset_csv": str(args.csv),
 
@@ -415,13 +436,15 @@ def main():
         # 7. Vérifier le dataset DVC
         # et enregistrer sa version exacte dans MLflow
         version_dvc = enregistrer_version_dvc(
-            args.csv
+            args.csv, avec_sha256=True
         )
 
         print(f"Dataset DVC : {version_dvc}")
 
         # 8. Enregistrer les poids du modèle
         # comme artifact MLflow
+        mlflow.log_param("modele_sha256", calculer_sha256(args.poids))
+        mlflow.set_tag("version_modele", version_modele)
         mlflow.log_artifact(
             str(args.poids),
             artifact_path="modele"

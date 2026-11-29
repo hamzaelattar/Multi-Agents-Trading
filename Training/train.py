@@ -9,7 +9,7 @@ from Chargeur_des_donnees.charger_donnees import FICHIER_DONNEES, charger_donnee
 from . import ALSTM_PPO, TradingEnv, train_ppo
 
 
-FICHIER_POIDS = Path(__file__).with_name("alstmppo.pt")
+FICHIER_POIDS = Path(__file__).with_name("alstmppo_gold_value.pt")
 
 
 def main():
@@ -144,6 +144,7 @@ def main():
     try:
         torch.save({
             "model_state_dict": model.state_dict(),
+            "portfolio_state": "gold_value",
             "debut_test": debut_test
         }, chemin_temporaire)
 

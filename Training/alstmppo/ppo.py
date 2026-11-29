@@ -189,11 +189,11 @@ def train_ppo(model, env, epochs=1, rollout_steps=512,
     buffer = Buffer()
     update = 0
 
-    # 0. Checkpoint de test séparé, sans toucher au checkpoint V1
+    # 0. Checkpoint du portefeuille en dollars
     chemin = (
         Path(checkpoint_path)
         if checkpoint_path is not None
-        else Path(__file__).resolve().parent / "checkpoints" / "dernier.pt"
+        else Path(__file__).resolve().parent / "checkpoints" / "dernier_gold_value.pt"
     )
 
     if csv_path is None:
@@ -220,6 +220,12 @@ def train_ppo(model, env, epochs=1, rollout_steps=512,
             map_location="cpu",
             weights_only=False
         )
+
+        if checkpoint.get("portfolio_state") != "gold_value":
+            raise ValueError(
+                "Ce checkpoint utilise un autre State. "
+                "La reprise exige un checkpoint gold_value."
+            )
 
         # Vérifier la compatibilité des données
         if (
@@ -299,6 +305,7 @@ def train_ppo(model, env, epochs=1, rollout_steps=512,
         # Enregistrer les paramètres une seule fois
         mlflow.log_params({
             "architecture": "ALSTM_Attention_DeepSets_PPO",
+            "portfolio_state": "gold_value",
             "dataset_csv": str(csv_path),
             "epochs": epochs,
             "rollout_steps": rollout_steps,
@@ -480,8 +487,8 @@ def train_ppo(model, env, epochs=1, rollout_steps=512,
                         env.portfolio["cash"]
                     ),
 
-                    "train_gold_quantity": float(
-                        env.portfolio["gold_quantity"]
+                    "train_gold_value": float(
+                        env.portfolio["gold_value"]
                     ),
 
                     "train_transactions": len(
@@ -518,6 +525,7 @@ def train_ppo(model, env, epochs=1, rollout_steps=512,
                     "env_t": env.t,
 
                     # Portefeuille et positions ouvertes
+                    "portfolio_state": "gold_value",
                     "portfolio": env.portfolio,
 
                     # Vérification du découpage
