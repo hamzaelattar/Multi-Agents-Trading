@@ -22,7 +22,7 @@ def configurer_mlflow():
 
 
 
-def enregistrer_version_dvc(chemin_csv):
+def enregistrer_version_dvc(chemin_csv, avec_sha256=False):
     import hashlib
     import yaml
 
@@ -46,10 +46,13 @@ def enregistrer_version_dvc(chemin_csv):
 
     # Vérifier que le CSV correspond réellement à cette version
     empreinte = hashlib.md5()
+    sha256 = hashlib.sha256() if avec_sha256 else None
 
     with open(csv, "rb") as fichier:
         for bloc in iter(lambda: fichier.read(8 * 1024 * 1024), b""):
             empreinte.update(bloc)
+            if sha256 is not None:
+                sha256.update(bloc)
 
     if (
         empreinte.hexdigest() != version_dvc
@@ -63,6 +66,11 @@ def enregistrer_version_dvc(chemin_csv):
     # Enregistrer la version dans le run MLflow actif
     mlflow.log_param("dataset_dvc_md5", version_dvc)
     mlflow.log_param("dataset_dvc_size", sortie["size"])
+
+    if sha256 is not None:
+        mlflow.log_param("dataset_sha256", sha256.hexdigest())
+        mlflow.log_param("dataset_fichier", csv.name)
+
     mlflow.log_artifact(
         str(fichier_dvc),
         artifact_path="dataset_dvc"

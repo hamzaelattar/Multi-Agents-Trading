@@ -7,7 +7,7 @@ class PositionEncoder(nn.Module):
     def __init__(self):
         super().__init__()
 
-        # Encoder chaque position : quantité et prix d'achat
+        # Encoder chaque position : valeur en dollars et prix d'achat
         self.phi = nn.Sequential(
             nn.Linear(2, 32),
             nn.ReLU(),

@@ -2,16 +2,21 @@ import numpy as np
 import torch
 
 
+DEFAULT_FEE = 0.0001
+DEFAULT_SLIPPAGE = 0.0001
+
+
 def build_portfolio_state(portfolio, current_price):
 
     cash = portfolio["cash"]
-    gold = portfolio["gold_quantity"]
 
     if current_price <= 0:
         raise ValueError("Le prix doit être positif.")
 
     # 1. Calculer la valeur actuelle de l'or
-    gold_value = gold * current_price
+    gold_value = portfolio["gold_value"] * (
+        current_price / portfolio["gold_price"]
+    )
 
     # 2. Calculer le bilan total
     equity = cash + gold_value
@@ -19,10 +24,10 @@ def build_portfolio_state(portfolio, current_price):
     if equity <= 0:
         raise ValueError("Le bilan doit être positif.")
 
-    # 3. Construire les 5 valeurs sans normalisation
+    # 3. Construire les 5 valeurs du portefeuille
     portfolio_state = torch.tensor([
         cash,
-        gold,
+        gold_value / equity,
         current_price,
         gold_value,
         equity
@@ -32,7 +37,7 @@ def build_portfolio_state(portfolio, current_price):
 
 
 def transition(portfolio, action, close_t, open_next,
-               close_next, fee=0.0001, slippage=0.0001,
+               close_next, fee=DEFAULT_FEE, slippage=DEFAULT_SLIPPAGE,
                timestamp=None):
 
     if min(close_t, open_next, close_next) <= 0:
@@ -43,17 +48,26 @@ def transition(portfolio, action, close_t, open_next,
 
     # 1. Récupérer le portefeuille
     cash = portfolio["cash"]
-    gold = portfolio["gold_quantity"]
+    gold_value = portfolio["gold_value"]
+    gold_price = portfolio["gold_price"]
     positions = portfolio["positions"]
 
     # 2. Bilan avant la transaction
-    old_equity = cash + gold * close_t
+    old_equity = cash + gold_value * (close_t / gold_price)
 
     if old_equity <= 0:
         raise ValueError("Le bilan doit être positif.")
 
     # 3. Limiter l'action
     action = float(np.clip(action, -1, 1))
+
+    # Valoriser les positions à l'ouverture avant de les échanger
+    open_ratio = open_next / gold_price
+    gold_value_open = 0.0
+
+    for position in positions:
+        position["gold_value"] *= open_ratio
+        gold_value_open += position["gold_value"]
 
     transaction = None
 
@@ -64,68 +78,72 @@ def transition(portfolio, action, close_t, open_next,
 
         price = open_next * (1 + slippage)
 
-        # Quantité achetée, frais inclus dans le budget
-        quantity = budget / (price * (1 + fee))
-
-        fees = quantity * price * fee
+        # Valeur payée pour l'or, frais inclus dans le budget
+        bought_value = budget / (1 + fee)
+        fees = bought_value * fee
 
         # Enregistrer séparément cette nouvelle position
         positions.append({
-            "quantity": quantity,
+            "gold_value": bought_value * (open_next / price),
             "buy_price": price
         })
 
         # Mise à jour du portefeuille
-        cash -= quantity * price + fees
-        gold += quantity
+        cash -= budget
 
         transaction = {
             "type": "BUY",
-            "quantity": quantity,
+            "gold_value": bought_value,
             "price": price,
             "fees": fees,
             "timestamp": timestamp
         }
 
-    # 5. VENTE : pourcentage de l'or possédé
-    elif action < 0 and gold > 1e-10:
+    # 5. VENTE : pourcentage de la valeur de l'or à l'ouverture
+    elif action < 0 and gold_value_open > 0.0:
 
-        quantity = gold * abs(action)
+        value_to_sell = gold_value_open * abs(action)
 
         price = open_next * (1 - slippage)
 
-        fees = quantity * price * fee
+        sold_value = value_to_sell * (price / open_next)
+        fees = sold_value * fee
 
         # Vendre les positions de la plus ancienne à la plus récente (FIFO)
-        remaining = quantity
+        remaining = value_to_sell
 
-        while remaining > 1e-10:
+        if value_to_sell == gold_value_open:
+            positions.clear()
 
+        while positions and remaining > 0.0:
             oldest = positions[0]
-            sold = min(oldest["quantity"], remaining)
+            sold = min(oldest["gold_value"], remaining)
 
-            oldest["quantity"] -= sold
+            oldest["gold_value"] -= sold
             remaining -= sold
 
             # Supprimer les positions entièrement vendues
-            if oldest["quantity"] <= 1e-10:
+            if oldest["gold_value"] == 0.0:
                 positions.pop(0)
 
         # Mise à jour du portefeuille
-        cash += quantity * price - fees
-        gold = sum(p["quantity"] for p in positions)
+        cash += sold_value - fees
 
         transaction = {
             "type": "SELL",
-            "quantity": quantity,
+            "gold_value": sold_value,
             "price": price,
             "fees": fees,
             "timestamp": timestamp
         }
 
-    # 6. Valeur actuelle de l'or
-    gold = sum(p["quantity"] for p in positions)
-    gold_value = gold * close_next
+    # 6. Valeur de l'or à la clôture
+    close_ratio = close_next / open_next
+    gold_value = 0.0
+
+    for position in positions:
+        position["gold_value"] *= close_ratio
+        gold_value += position["gold_value"]
 
     # 7. Nouveau bilan total
     new_equity = cash + gold_value
@@ -137,7 +155,6 @@ def transition(portfolio, action, close_t, open_next,
 
     # 9. Sauvegarder le portefeuille
     portfolio["cash"] = max(0.0, cash)
-    portfolio["gold_quantity"] = max(0.0, gold)
     portfolio["gold_price"] = close_next
     portfolio["gold_value"] = gold_value
     portfolio["equity"] = new_equity
@@ -158,6 +175,8 @@ class TradingEnv:
         self.features = features
         self.opens = opens
         self.closes = closes
+        self.fee = DEFAULT_FEE
+        self.slippage = DEFAULT_SLIPPAGE
 
         self.start = start
         self.end = len(features) - 1 if end is None else end
@@ -173,7 +192,6 @@ class TradingEnv:
 
         self.portfolio = {
             "cash": 10000.0,
-            "gold_quantity": 0.0,
             "gold_price": float(self.closes[self.t]),
             "gold_value": 0.0,
             "equity": 10000.0,
@@ -199,10 +217,10 @@ class TradingEnv:
 
         portfolio_state = portfolio_state.unsqueeze(0)
 
-        # Positions actuellement ouvertes : quantité et prix d'achat
+        # Positions actuellement ouvertes : valeur en dollars et prix d'achat
         positions = torch.tensor(
             [
-                [p["quantity"], p["buy_price"]]
+                [p["gold_value"], p["buy_price"]]
                 for p in self.portfolio["positions"]
             ],
             dtype=torch.float32
@@ -224,7 +242,9 @@ class TradingEnv:
             action=action,
             close_t=self.closes[self.t],
             open_next=self.opens[self.t+1],
-            close_next=self.closes[self.t+1]
+            close_next=self.closes[self.t+1],
+            fee=self.fee,
+            slippage=self.slippage
         )
 
         # Passer à la bougie suivante
