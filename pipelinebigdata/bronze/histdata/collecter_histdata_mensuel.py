@@ -17,6 +17,11 @@ from zipfile import BadZipFile, ZipFile
 from collecter_histdata_pilote import entry, main as download
 
 
+PROJECT = Path(__file__).resolve().parents[3]
+ARCHIVES = PROJECT / "pipelinebigdata/bronze/outputs/acquisition/recovered/autres_fournisseurs/histdata"
+EXTRACTIONS = PROJECT / "data/xauusd/histdata"
+
+
 def sha256(path):
     with path.open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
@@ -56,23 +61,28 @@ def audit_csv(path, duckdb):
     return {key: value if key.endswith('_raw') else int(value) for key, value in summary.items()}
 
 
-def audit_archive(archive, month, duckdb):
+def audit_archive(archive, month, duckdb, raw=None):
     manifest = archive.with_suffix('.json')
     origin = json.loads(manifest.read_text(encoding='utf-8'))
     if origin['month'] != month or origin['sha256'] != sha256(archive):
         raise ValueError(f'Empreinte ou mois incohérent pour {archive.name}')
     audit_path = archive.with_suffix('.audit.json')
+    metadata = archive.parent / 'brut'
+    raw = metadata if raw is None else raw
+
+    def extracted(name):
+        return (raw if name.endswith('.csv') else metadata) / name
+
     if audit_path.exists():
         saved = json.loads(audit_path.read_text(encoding='utf-8'))
         if saved['archive_sha256'] != origin['sha256'] or any(
-            sha256(archive.parent / 'brut' / item['file']) != item['sha256'] for item in saved['files']
+            sha256(extracted(item['file'])) != item['sha256'] for item in saved['files']
         ):
             raise ValueError(f'Les données auditées ont changé pour {month}')
         return saved
 
     stem = 'DAT_ASCII_XAUUSD_T_' + month.replace('-', '')
     names = [stem + suffix for suffix in ('.csv', '.txt')]
-    raw = archive.parent / 'brut'
     with TemporaryDirectory(prefix='audit_', dir=archive.parent) as staging, ZipFile(archive) as zipfile:
         staging = Path(staging)
         if sorted(zipfile.namelist()) != sorted(names):
@@ -85,7 +95,8 @@ def audit_archive(archive, month, duckdb):
             with zipfile.open(name) as source, path.open('xb') as destination:
                 shutil.copyfileobj(source, destination, 1024 * 1024)
             digest = sha256(path)
-            if (raw / name).exists() and sha256(raw / name) != digest:
+            target = extracted(name)
+            if target.exists() and sha256(target) != digest:
                 raise ValueError(f'Le fichier brut existant diffère de l’archive : {name}')
             files.append({'file': name, 'bytes': path.stat().st_size, 'sha256': digest})
 
@@ -95,10 +106,10 @@ def audit_archive(archive, month, duckdb):
                 or not all(summary[key].startswith(prefix) for key in ('first_raw', 'last_raw'))):
             raise ValueError(f'Lot incohérent : {month} {summary}')
 
-        raw.mkdir(exist_ok=True)
         for name in names:
-            target = raw / name
+            target = extracted(name)
             if not target.exists():
+                target.parent.mkdir(parents=True, exist_ok=True)
                 (staging / name).rename(target)
 
     report = {'source': 'HistData', 'month': month, 'status': 'audited',
@@ -118,7 +129,7 @@ def months(start, end):
         current = (current.replace(day=28) + timedelta(days=4)).replace(day=1)
 
 
-def collect(out, duckdb, start, end, pause, offline):
+def collect(out, duckdb, start, end, pause, offline, raw_out=None):
     previous_request = None
     journal = out / 'collecte_mensuelle.jsonl'
     out.mkdir(parents=True, exist_ok=True)
@@ -133,7 +144,8 @@ def collect(out, duckdb, start, end, pause, offline):
                     time.sleep(max(0, pause - (time.monotonic() - previous_request)))
                 download(archive.parent, month)
                 previous_request = time.monotonic()
-            report = audit_archive(archive, month, duckdb)
+            raw_month = raw_out / month[:4] / month[5:] / 'brut' if raw_out is not None else None
+            report = audit_archive(archive, month, duckdb, raw_month)
         except (OSError, ValueError, RuntimeError, IncompleteRead, BadZipFile) as error:
             with journal.open('a', encoding='utf-8') as stream:
                 stream.write(json.dumps({'month': month, 'status': 'stopped', 'error': str(error)}) + '\n')
@@ -144,11 +156,13 @@ def collect(out, duckdb, start, end, pause, offline):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--out', required=True, type=Path)
+    parser.add_argument('--out', default=ARCHIVES, type=Path)
+    parser.add_argument('--raw-out', type=Path)
     parser.add_argument('--duckdb', required=True, type=Path)
     parser.add_argument('--from', required=True, dest='start')
     parser.add_argument('--through', required=True, dest='end')
     parser.add_argument('--pause', type=float, default=5)
     parser.add_argument('--offline', action='store_true')
     args = parser.parse_args()
-    collect(args.out, args.duckdb, args.start, args.end, args.pause, args.offline)
+    raw_out = args.raw_out or (EXTRACTIONS if args.out.resolve() == ARCHIVES else None)
+    collect(args.out, args.duckdb, args.start, args.end, args.pause, args.offline, raw_out)

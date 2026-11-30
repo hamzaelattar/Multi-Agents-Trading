@@ -10,6 +10,10 @@ import runpy
 import sys
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from pipelinebigdata.shared.layout import Layout
+
+
 def encodings(tokens, width=4):
     if width == 0:
         if not tokens:
@@ -28,8 +32,8 @@ def encodings(tokens, width=4):
 
 
 def main(root, output):
-    original = root / 'data'
-    pilot = root / 'data/source_runs/pilote_jforex/XAUUSD_2021-01-05_JForex_UTC.csv'
+    layout = Layout(root, root / 'data', 'full_notebooks')
+    pilot = layout.input('source_runs/pilote_jforex/XAUUSD_2021-01-05_JForex_UTC.csv')
     module = runpy.run_path(str(Path(__file__).with_name('comparer_pilote_jforex.py')))
     reference = module['provider_ticks'](pilot)
     providers = Counter(t for t, _ in reference)
@@ -38,8 +42,8 @@ def main(root, output):
     start, end = (module[k] + offset for k in ('START', 'END'))
     label_start, label_end = [clock.strftime(module['LOCAL_FORMAT'])[:23].encode('ascii') for clock in (start, end)]
 
-    files = sorted(original.glob('XAUUSD_Ticks_*.csv'))
-    assert len(files) == 2
+    files = [layout.input(name) for name in ('XAUUSD_Ticks_2004.01.01_2021.10.15.csv',
+                                             'XAUUSD_Ticks_2021.01.04_2026.11.20.csv')]
     with files[0].open('rb') as a, files[1].open('rb') as b:
         block = []
         for file in (a, b):

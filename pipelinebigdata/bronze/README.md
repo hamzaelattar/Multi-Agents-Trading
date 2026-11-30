@@ -19,14 +19,14 @@ Depuis la racine du dépôt, avec Node.js et le binaire DuckDB installé :
 npm.cmd ci --prefix pipelinebigdata/bronze/acquisition
 $projet = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'Multi-Agents-Trading'
 $donnees = Join-Path $projet 'data'
-$bronze = Join-Path $projet 'data/source_runs'
+$bronze = Join-Path $projet 'pipelinebigdata/bronze/outputs/acquisition/source_runs'
 $duckdb = Join-Path $env:LOCALAPPDATA 'duckdb/cli/2.0.1/duckdb.exe'
 node pipelinebigdata/bronze/acquisition/collecter_dukascopy.cjs --from 2021-01-05 --through 2021-01-05 --out $bronze --duckdb $duckdb
 ```
 
 `--through` inclut le jour indiqué. Après validation du pilote, employer le même dossier et traiter les mois par plages successives. Le collecteur écrit un CSV UTC par journée, organisé par année et par mois, avec un manifeste JSON de provenance, de contrôles DuckDB et d’empreinte SHA-256. Au redémarrage, il vérifie l’empreinte des journées déjà terminées et réutilise le cache des autres journées. Une réponse vide est consignée comme non vérifiée. Un refus d’accès arrête la collecte.
 
-Les volumes fournisseur sont demandés en `millions`, selon les unités de dukascopy-node. L’équivalence avec les CSV historiques locaux reste à vérifier. Les fichiers Bronze et le cache restent dans le dossier local `data/`. [Paramètres dukascopy-node](https://www.dukascopy-node.app/config/node) · [Export S3 Requester Pays de Dukascopy](https://wiki.dukascopy.com/en/development/data-export/)
+Les volumes fournisseur sont demandés en `millions`, selon les unités de dukascopy-node. L’équivalence avec les CSV historiques locaux reste à vérifier. Les journaux et le cache de collecte sont conservés sous `pipelinebigdata/bronze/outputs/acquisition/`. [Paramètres dukascopy-node](https://www.dukascopy-node.app/config/node) · [Export S3 Requester Pays de Dukascopy](https://wiki.dukascopy.com/en/development/data-export/)
 
 ## Reproduire l’audit local
 

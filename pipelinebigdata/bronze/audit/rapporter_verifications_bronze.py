@@ -17,6 +17,10 @@ LONG_DATE = '2026-11-24'
 SECTION = 'verifications-jforex-2026-11-24'
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from pipelinebigdata.shared.layout import Layout
+
+
 def count_minutes(rows):
     return len({t.replace(second=0, microsecond=0) for t, _ in rows})
 
@@ -45,12 +49,11 @@ def read_export(module, file):
 
 def inspect_dates(root, journal):
     module = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'jforex/comparer_pilote_jforex.py'))
-    data = root / 'data'
-    old = data / 'XAUUSD_Ticks_2004.01.01_2021.10.15.csv'
-    recent = data / 'XAUUSD_Ticks_2021.01.04_2026.11.20.csv'
-    bronze = root / 'data/source_runs'
-    followup = bronze / f'verifications_jforex_{LONG_DATE}'
-    initial = bronze / 'pilote_jforex/XAUUSD_2021-01-05_JForex_UTC.csv'
+    layout = Layout(root, root / 'data', 'full_notebooks')
+    old = layout.input('XAUUSD_Ticks_2004.01.01_2021.10.15.csv')
+    recent = layout.input('XAUUSD_Ticks_2021.01.04_2026.11.20.csv')
+    followup = f'source_runs/verifications_jforex_{LONG_DATE}'
+    initial = layout.input('source_runs/pilote_jforex/XAUUSD_2021-01-05_JForex_UTC.csv')
     results = {}
     for day in DAYS:
         start = datetime.fromisoformat(day).replace(tzinfo=timezone.utc)
@@ -58,7 +61,7 @@ def inspect_dates(root, journal):
                                           UTC_PATTERN=re.compile(re.escape(day) + r'T\d{2}:\d{2}:\d{2}\.\d{3}Z'))
         source = old if day.startswith('2007') else recent
         local = module['local_ticks'](source)
-        file = followup / f'{day}.csv'
+        file = layout.input(f'{followup}/{day}.csv')
         seen = [row for row in journal if row['date_utc'] == day]
         rows = read_export(module, file) if file.is_file() else []
         assert len(rows) == sum(int(row['ticks']) for row in seen)
@@ -172,11 +175,12 @@ def build_section(results, precision):
 
 
 def main(root, baseline, output):
-    followup = root / f'data/source_runs/verifications_jforex_{LONG_DATE}'
-    with (followup / 'heures.tsv').open(encoding='utf-8', newline='') as stream:
+    layout = Layout(root, root / 'data', 'full_notebooks')
+    followup = f'source_runs/verifications_jforex_{LONG_DATE}'
+    with layout.input(f'{followup}/heures.tsv').open(encoding='utf-8', newline='') as stream:
         journal = list(csv.DictReader(stream, delimiter='\t'))
     results = inspect_dates(root, journal)
-    proof = json.loads((followup / 'preuves_decimales_2021-01-05.json').read_text(encoding='utf-8'))
+    proof = json.loads(layout.input(f'{followup}/preuves_decimales_2021-01-05.json').read_text(encoding='utf-8'))
     report = baseline.read_text(encoding='utf-8')
     assert SECTION not in report and '</main></body></html>' in report
     report = report.replace('<h1>Audit Bronze XAUUSD · 2004–2026</h1>',
@@ -184,7 +188,9 @@ def main(root, baseline, output):
                             f'<p><a href="#{SECTION}">Voir les vérifications JForex et les statuts par canal</a>.</p>')
     report = report.replace('</main></body></html>', build_section(results, proof['counts']) + '</main></body></html>')
     output.write_text(report, encoding='utf-8')
-    (followup / 'comparaisons_verification.json').write_text(json.dumps(results, indent=2) + '\n', encoding='utf-8')
+    comparison = layout.canonical_input('reports/comparaisons_verification.json')
+    comparison.parent.mkdir(parents=True, exist_ok=True)
+    comparison.write_text(json.dumps(results, indent=2) + '\n', encoding='utf-8')
     for day, info in results.items():
         best = info['best_comparison']
         if best:

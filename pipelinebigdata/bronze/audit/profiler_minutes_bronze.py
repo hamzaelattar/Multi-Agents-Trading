@@ -5,6 +5,11 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from pipelinebigdata.shared.layout import Layout
+
 
 FILES = {
     'ancien': 'XAUUSD_Ticks_2004.01.01_2021.10.15.csv',
@@ -62,7 +67,8 @@ def main():
     parser.add_argument('--duckdb', type=Path, required=True)
     parser.add_argument('--export', choices=FILES, required=True)
     args = parser.parse_args()
-    source = (args.data / FILES[args.export]).resolve(strict=True)
+    layout = Layout(Path(__file__).resolve().parents[3], args.data, 'full_notebooks')
+    source = layout.input(FILES[args.export]).resolve(strict=True)
     target = args.out.resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists():

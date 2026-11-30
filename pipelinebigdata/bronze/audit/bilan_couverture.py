@@ -7,38 +7,44 @@ import json
 import re
 from pathlib import Path
 
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from pipelinebigdata.shared.layout import Layout
+
 
 def read_json(path):
     return json.loads(path.read_text(encoding='utf-8-sig'))
 
 
 def write_coverage(data):
-    archive = data / 'recovered/autres_fournisseurs'
-    histdata = archive / 'histdata'
-    reports = data / 'reports'
-    baseline_path = data / 'source_runs/audit_local/bilan_annuel.csv'
+    layout = Layout(Path(__file__).resolve().parents[3], data, 'full_notebooks')
+    archive = 'recovered/autres_fournisseurs'
+    reports = layout.acquisition / 'reports'
+    reports.mkdir(parents=True, exist_ok=True)
+    baseline_path = layout.input('source_runs/audit_local/bilan_annuel.csv')
     with baseline_path.open(encoding='utf-8-sig', newline='') as stream:
         baseline = list(csv.DictReader(stream))
 
     output = reports / 'Couverture_annuelle_XAUUSD.csv'
     pending = output.with_suffix('.tmp')
-    gains_path = reports / 'Apport_minutes_UTC_XAUUSD.json'
+    gains_path = layout.input('reports/Apport_minutes_UTC_XAUUSD.json')
     gains = read_json(gains_path) if gains_path.is_file() else {}
-    histdata_gains_path = reports / 'Apport_minutes_HistData_XAUUSD.json'
+    histdata_gains_path = layout.input('reports/Apport_minutes_HistData_XAUUSD.json')
     historic_gains = read_json(histdata_gains_path) if histdata_gains_path.is_file() else {}
     table = []
     for row in baseline:
         year = row['année']
-        monthly = [read_json(path) for path in sorted((histdata / year).glob('*/HISTDATA_*.audit.json'))]
+        monthly = [read_json(layout.input(key)) for key in layout.source_ids(f'{archive}/histdata/{year}/*/HISTDATA_*.audit.json')]
         raw_gain = historic_gains.get(year, {})
         if raw_gain.get('mois_audites') != len(monthly):
             raw_gain = {}
-        mirror_dir = archive / 'touhid_xauusd' / year
-        mirror_path = mirror_dir / 'audit_annuel.json'
+        mirror_dir = f'{archive}/touhid_xauusd/{year}'
+        mirror_path = layout.input(f'{mirror_dir}/audit_annuel.json')
         if not mirror_path.exists():
-            mirror_path = mirror_dir / 'semaines_publiques/audit_annuel.json'
+            mirror_path = layout.input(f'{mirror_dir}/semaines_publiques/audit_annuel.json')
         mirror = read_json(mirror_path) if mirror_path.is_file() else {}
-        carlos_path = archive / 'carlos_silva_xauusd' / f'year={year}/audit_annuel.json'
+        carlos_path = layout.input(f'{archive}/carlos_silva_xauusd/year={year}/audit_annuel.json')
         carlos = read_json(carlos_path) if carlos_path.is_file() else {}
         table.append({
             'annee': year,
@@ -62,9 +68,9 @@ def write_coverage(data):
             'ticks_archive_carlos_silva': carlos.get('ticks'),
             'debut_archive_carlos_utc': carlos.get('first_utc'),
             'fin_archive_carlos_utc': carlos.get('last_utc'),
-            'dossier_histdata': (histdata / year).relative_to(data).as_posix() if monthly else None,
-            'dossier_archive_independante': (mirror_path.parent / 'brut').relative_to(data).as_posix() if mirror else None,
-            'dossier_archive_carlos': carlos_path.parent.relative_to(data).as_posix() if carlos else None,
+            'dossier_histdata': f'xauusd/histdata/{year}' if monthly else None,
+            'dossier_archive_independante': f'xauusd/touhid/{year}/brut' if mirror else None,
+            'dossier_archive_carlos': f'xauusd/carlos_silva/year={year}' if carlos else None,
         })
 
     with pending.open('w', encoding='utf-8-sig', newline='') as stream:

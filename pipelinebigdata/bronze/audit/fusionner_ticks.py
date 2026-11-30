@@ -10,11 +10,17 @@ import re
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+import sys
 
-DOSSIER_DONNEES = Path(__file__).resolve().parents[3] / "data"
-ANCIEN = DOSSIER_DONNEES / "XAUUSD_Ticks_2004.01.01_2021.10.15.csv"
-RECENT = DOSSIER_DONNEES / "XAUUSD_Ticks_2021.01.04_2026.11.20.csv"
-SORTIE = DOSSIER_DONNEES / "XAUUSD_Ticks_fusion_brute.csv.gz"
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from pipelinebigdata.shared.layout import Layout
+
+
+PROJECT = Path(__file__).resolve().parents[3]
+LAYOUT = Layout(PROJECT, PROJECT / "data", "full_notebooks")
+ANCIEN = LAYOUT.input("XAUUSD_Ticks_2004.01.01_2021.10.15.csv")
+RECENT = LAYOUT.input("XAUUSD_Ticks_2021.01.04_2026.11.20.csv")
+SORTIE = LAYOUT.acquisition / "XAUUSD_Ticks_fusion_brute.csv.gz"
 ENTETE = b"Time (EET),Ask,Bid,AskVolume,BidVolume"
 TAILLE_DATE = 23
 TAILLE_BLOC = 8 * 1024 * 1024
@@ -122,6 +128,7 @@ def fusionner(chemin_ancien, chemin_recent, sortie):
         ancien.seek(debut_ancien)
         recent.seek(debut_recent)
 
+        sortie.parent.mkdir(parents=True, exist_ok=True)
         fichier = NamedTemporaryFile(
             dir=sortie.parent, prefix=f"{sortie.name}.", suffix=".part", delete=False
         )

@@ -7,24 +7,34 @@ import json
 from pathlib import Path
 import subprocess
 
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from pipelinebigdata.shared.layout import Layout
+
 
 def sql_path(path):
     return "'" + path.resolve().as_posix().replace("'", "''") + "'"
 
 
 def coverage(data, duckdb, year):
-    providers = data / 'recovered/autres_fournisseurs'
-    touhid = providers / 'touhid_xauusd' / str(year)
-    carlos = providers / 'carlos_silva_xauusd' / f'year={year}'
-    if (touhid / 'audit_annuel.json').is_file():
-        manifest_path = touhid / 'audit_annuel.json'
-        source = sql_path(touhid / 'brut/*.csv.gz')
+    layout = Layout(Path(__file__).resolve().parents[3], data, 'full_notebooks')
+    providers = 'recovered/autres_fournisseurs'
+    touhid = f'{providers}/touhid_xauusd/{year}'
+    carlos = f'{providers}/carlos_silva_xauusd/year={year}'
+    touhid_audit = layout.input(f'{touhid}/audit_annuel.json')
+    carlos_audit = layout.input(f'{carlos}/audit_annuel.json')
+    if touhid_audit.is_file():
+        manifest_path = touhid_audit
+        raw = data / 'xauusd/touhid' / str(year)
+        source = sql_path((raw if raw.is_dir() else data / touhid) / 'brut/*.csv.gz')
         relation = f"""read_csv({source}, auto_detect=false, header=true, delim=',',
             columns={{'timestamp':'VARCHAR','ask':'VARCHAR','bid':'VARCHAR',
                       'ask_volume':'VARCHAR','bid_volume':'VARCHAR'}})"""
-    elif (carlos / 'audit_annuel.json').is_file():
-        manifest_path = carlos / 'audit_annuel.json'
-        relation = f"read_parquet({sql_path(carlos / 'month=*/*.parquet')})"
+    elif carlos_audit.is_file():
+        manifest_path = carlos_audit
+        raw = data / 'xauusd/carlos_silva' / f'year={year}'
+        relation = f"read_parquet({sql_path((raw if raw.is_dir() else data / carlos) / 'month=*/*.parquet')})"
     else:
         raise FileNotFoundError(f'Aucune source UTC auditée pour {year}')
     manifest = json.loads(manifest_path.read_text(encoding='utf-8-sig'))
@@ -37,13 +47,15 @@ def coverage(data, duckdb, year):
 
 
 def coverage_histdata(data, duckdb, year):
-    folder = data / 'recovered/autres_fournisseurs/histdata' / str(year)
+    layout = Layout(Path(__file__).resolve().parents[3], data, 'full_notebooks')
+    folder = f'recovered/autres_fournisseurs/histdata/{year}'
     monthly = []
     files = []
-    for manifest in sorted(folder.glob('*/HISTDATA_*.audit.json')):
+    for key in layout.source_ids(f'{folder}/*/HISTDATA_*.audit.json'):
+        manifest = layout.input(key)
         report = json.loads(manifest.read_text(encoding='utf-8'))
         tick_file, = [row['file'] for row in report['files'] if row['file'].endswith('.csv')]
-        files.append(sql_path(manifest.parent / 'brut' / tick_file))
+        files.append(sql_path(layout.input((Path(key).parent / 'brut' / tick_file).as_posix())))
         monthly.append(report)
     if not monthly:
         raise FileNotFoundError(f'Aucune archive HistData auditée pour {year}')
@@ -65,7 +77,8 @@ def measure(data, duckdb, year, relation, clock, offsets):
         for shift in offsets
     )
     absent = ' AND '.join(f'local{shift}.minute_exportee IS NULL' for shift in offsets)
-    audit = data / 'source_runs/audit_local'
+    layout = Layout(Path(__file__).resolve().parents[3], data, 'full_notebooks')
+    audit = layout.input('source_runs/audit_local')
     old = sql_path(audit / 'minutes_ancien.parquet')
     recent = sql_path(audit / 'minutes_recent.parquet')
     query = f"""
@@ -106,7 +119,9 @@ if __name__ == '__main__':
     parser.add_argument('--histdata', action='store_true')
     args = parser.parse_args()
     name = 'Apport_minutes_HistData_XAUUSD.json' if args.histdata else 'Apport_minutes_UTC_XAUUSD.json'
-    output = args.data / 'reports' / name
+    layout = Layout(Path(__file__).resolve().parents[3], args.data, 'full_notebooks')
+    output = layout.canonical_input(f'reports/{name}')
+    output.parent.mkdir(parents=True, exist_ok=True)
     compare = coverage_histdata if args.histdata else coverage
     results = json.loads(output.read_text(encoding='utf-8')) if output.is_file() else {}
     for year in args.years:

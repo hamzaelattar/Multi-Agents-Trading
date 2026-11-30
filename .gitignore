@@ -30,6 +30,7 @@ Training/backtest*.csv
 
 # Données et sorties locales
 /data/*
+/pipelinebigdata/*/outputs/
 !/data/README.md
 /.profilage_temp/
 

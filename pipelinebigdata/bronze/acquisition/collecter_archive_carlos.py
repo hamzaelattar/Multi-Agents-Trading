@@ -17,7 +17,12 @@ DATASET = 'CarlosSilva1/xauusd-ticks'
 REVISION = 'd14fc64dc3b0452732e60662d94b500a6bb3d534'
 
 
-def collect(out, year, duckdb):
+PROJECT = Path(__file__).resolve().parents[3]
+EXTRACTIONS = PROJECT / "data/xauusd/carlos_silva"
+AUDITS = PROJECT / "pipelinebigdata/bronze/outputs/acquisition/recovered/autres_fournisseurs/carlos_silva_xauusd"
+
+
+def collect(out, year, duckdb, audit_out=None):
     api = f'https://huggingface.co/api/datasets/{DATASET}/revision/{REVISION}?blobs=true'
     with urlopen(api, timeout=30) as response:
         catalogue = json.load(response)
@@ -67,7 +72,9 @@ FROM read_parquet('{path}');
         raise ValueError(f'Bornes UTC incohérentes : {summary}')
     report = {'source': DATASET, 'license': 'CC-BY-4.0 (publisher)', 'revision': REVISION,
               'status': 'audited', 'validation_status': 'pending', **summary, 'files': files}
-    audit = year_dir / 'audit_annuel.json'
+    audit_dir = year_dir if audit_out is None else audit_out / year_dir.name
+    audit_dir.mkdir(parents=True, exist_ok=True)
+    audit = audit_dir / 'audit_annuel.json'
     pending = audit.with_suffix('.tmp')
     pending.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
     pending.replace(audit)
@@ -76,8 +83,10 @@ FROM read_parquet('{path}');
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--out', required=True, type=Path)
+    parser.add_argument('--out', default=EXTRACTIONS, type=Path)
+    parser.add_argument('--audit-out', type=Path)
     parser.add_argument('--duckdb', required=True, type=Path)
     parser.add_argument('--year', required=True, type=int)
     args = parser.parse_args()
-    collect(args.out, args.year, args.duckdb)
+    audit_out = args.audit_out or (AUDITS if args.out.resolve() == EXTRACTIONS else None)
+    collect(args.out, args.year, args.duckdb, audit_out)

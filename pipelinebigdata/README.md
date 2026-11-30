@@ -1,38 +1,75 @@
 # Pipeline Big Data XAUUSD
 
-## Ordre d’exécution
+Dans VS Code, ouvrir le projet dans Ubuntu WSL2 et sélectionner le noyau **Python (XAUUSD PySpark WSL2)**. Exécuter les notebooks dans l’ordre avec **Tout exécuter**. Attendre que le notebook courant termine ses contrôles avant de passer au suivant.
 
-| Notebook | Entrée | Sortie |
+| Étape | Entrée | Sorties sous `outputs/full_notebooks/` |
 | --- | --- | --- |
-| [01 Bronze](notebooks/01_Bronze.ipynb) | Originaux et lots récupérés | Catalogue, profil Spark par mois et par source, empreintes et métriques. |
-| [02 Silver](notebooks/02_Silver.ipynb) | Catalogue et audit Bronze compatibles | Réparations prouvées, ticks en UTC, quarantaine et neuf séries OHLCV. |
-| [03 Gold](notebooks/03_Gold.ipynb) | Ticks validés et bougies Silver | Variables causales, catalogue des features et profil numérique. |
-| [04 Dataset Builder](notebooks/04_Dataset_Builder.ipynb) | Features et catalogue Gold | Jeux Parquet Train, Validation et Test, fenêtres, paramètres du scaler et bilan. |
+| [01 Bronze](bronze/01_Bronze.ipynb) | Extractions brutes et preuves d’acquisition | Catalogue, profils mensuels et contrôles d’intégrité |
+| [02 Silver](silver/02_Silver.ipynb) | Catalogue et profils Bronze | Ticks UTC, rejets, réconciliation et neuf horizons OHLCV |
+| [03 Gold](gold/03_Gold.ipynb) | Ticks et bougies Silver | Variables causales, catalogue et profils numériques |
+| [04 Dataset Builder](dataset_builder/04_Dataset_Builder.ipynb) | Parquet et catalogue Gold | Train, Validation, Test, scaler et bilan |
 
-Chaque notebook initialise sa propre session Spark. Exécuter les quatre avec le même périmètre et le même `XAUUSD_RUN_LABEL`. Les manifestes et marqueurs vérifient les dépendances. Par défaut, les cellules consultent en mode `SNAPSHOT` les checkpoints FULL du 1er janvier 2004 au 23 novembre 2026, même pendant le traitement. Sous Linux ou Ubuntu WSL2, le noyau utilise Python, Java 17, PySpark 4.0.1, PyArrow, Psutil et Matplotlib.
+Le mode par défaut est `FULL`, du 1er janvier 2004 au 23 novembre 2026 inclus. Relancer un notebook FULL avec le même nom de run reprend ses checkpoints compatibles. Le mode `SNAPSHOT` consulte les résultats déjà publiés. Pour un autre périmètre, conserver les mêmes `XAUUSD_MODE`, `XAUUSD_RUN_LABEL` et bornes dans les quatre notebooks. Un pilote utilise `XAUUSD_MODE=PILOT`, `XAUUSD_FROM` et `XAUUSD_TO`, avec une borne finale UTC exclue.
 
-`XAUUSD_DATASET_OPTIONS` accepte un objet JSON. Exemples de réglages : `features` peut être `"all"` ou une liste de colonnes, `families` filtre selon le catalogue Gold, `lookback` fixe la longueur de fenêtre, et `scaler` accepte `standard`, `minmax`, `robust` et `none`. Les options personnalisées ont une sortie identifiée par leur empreinte. Les seuils de disponibilité et les valeurs manquantes peuvent exclure une observation. Consulter les effectifs et la couverture avant d’utiliser un dataset.
+`XAUUSD_DATASET_OPTIONS` accepte un objet JSON. `features` vaut `"all"` ou une liste de colonnes, `families` filtre le catalogue Gold, `lookback` fixe la taille de fenêtre et `scaler` accepte `standard`, `minmax`, `robust` et `none`.
 
-## Visualisations des partitions
+## Arborescence
 
-- **Bronze** montre la progression, la couverture annuelle et mensuelle par canal, les anomalies, le déséquilibre Spark, les tailles physiques et l’activité horaire.
-- **Silver** montre la réconciliation par année, les rejets par mois ainsi que les fichiers, tailles et bougies par horizon.
-- **Gold** montre la répartition des observations par année et horizon, la disponibilité des variables et les tailles des fichiers.
-- **Dataset Builder** montre le poids des splits, leur répartition annuelle et le contenu des fichiers physiques.
+```text
+pipelinebigdata/
+├── airflow/
+│   ├── dags/
+│   │   └── xauusd.py
+│   ├── run_notebook.py
+│   └── start.sh
+├── bronze/
+│   ├── 01_Bronze.ipynb
+│   ├── acquisition/
+│   ├── audit/
+│   ├── histdata/
+│   ├── jforex/
+│   └── preuves/
+├── silver/
+│   └── 02_Silver.ipynb
+├── gold/
+│   └── 03_Gold.ipynb
+├── dataset_builder/
+│   └── 04_Dataset_Builder.ipynb
+└── shared/
+    ├── bar_rollup.py
+    ├── layout.py
+    └── runtime.py
+```
 
-Pour zoomer sur les heures d’une année Bronze déjà publiée, configurer `XAUUSD_PLOT_YEAR` et réexécuter la cellule d’activité horaire. Les mois sans publication sont affichés en gris. Les graphiques de stockage distinguent les tâches Spark des fichiers Parquet. Dans WSL2, le noyau installé inclut PyArrow pour relire les seules colonnes de dates nécessaires.
+### Dossiers générés localement
 
-## Outils Bronze
+Les sorties volumineuses restent dans les dossiers ci-dessous. `<run>` correspond notamment à `full_notebooks` ou `test_airflow_smoke_20261127`. Les dossiers de partition se créent selon la période et les horizons exécutés.
 
-- [acquisition/](bronze/acquisition/) contient les collecteurs et le pilote S3.
-- [audit/](bronze/audit/) contient les contrôles DuckDB, le rapprochement, la fusion brute historique et les générateurs de rapports.
-- [jforex/](bronze/jforex/) et [histdata/](bronze/histdata/) regroupent les outils propres à chaque fournisseur.
-- [preuves/](bronze/preuves/) conserve des résultats, empreintes et rapports de référence versionnés.
+| Chemin | Sous-dossiers |
+| --- | --- |
+| `bronze/outputs/acquisition/` | `archives/`, `logs/`, `manifests/`, `quarantine/`, `recovered/`, `reports/`, `source_runs/` |
+| `bronze/outputs/<run>/` | `manifests/`, `reports/`, `profile/chunk=…/` avec les profils `duplicates/`, `minutes/`, `order/`, `partitions/`, `quality/`, `repeated_timestamps/` |
+| `silver/outputs/<run>/` | `manifests/`, `reports/`, `normalized_sources/chunk=…/`, `quarantine/`, `ticks/year=…/month=…/`, `bars/<horizon>/slice=…/year=…/month=…/` |
+| `gold/outputs/<run>/` | `manifests/`, `reports/`, `features/<horizon>/` |
+| `dataset_builder/outputs/<run>/` | `manifests/`, `reports/`, `spark_xauusd/split=train/`, `spark_xauusd/split=validation/`, `spark_xauusd/split=test/` |
 
-Le mode PySpark `SNAPSHOT` est le mode par défaut. Il consulte les résultats présents sans calcul Spark. `TEST` et `PILOT` écrivent respectivement sous `data/pipeline_runs/test/` et `data/pipeline_runs/pilot_<debut>_<fin>/`. `FULL` écrit sous `data/pipeline_runs/full_notebooks/` par défaut. Un pilote s’active avec `XAUUSD_MODE=PILOT`, `XAUUSD_FROM` et `XAUUSD_TO` (borne UTC exclue). Les profils et résultats de pilotage sont séparés des sorties FULL. Les métriques non exposées par Spark UI sont marquées indisponibles.
+Les bilans JSON publiés avant la réorganisation sont accessibles dans le [tag du run FULL](https://github.com/hamzaelattar/Multi-Agents-Trading/tree/xauusd-full-2026-11-30/pipelinebigdata/results/full_notebooks).
 
-`XAUUSD_PROJECT_DIR` permet d’indiquer la racine du projet. `XAUUSD_DATA_DIR` permet de pointer les notebooks vers un autre emplacement de données.
+## Données et acquisition
 
-## Préparation Binance XAUUSDT
+Les extractions brutes du pipeline vivent dans `data/xauusd/`. Les archives, preuves et journaux d’acquisition sont sous `bronze/outputs/acquisition/`. Le [guide Bronze](bronze/README.md) décrit les collecteurs.
 
-[binance/calculer_indicateurs.py](binance/calculer_indicateurs.py) prépare les bougies et les indicateurs du CSV destiné aux modèles actuels. Il lit et écrit sous `data/binance/` par défaut. Les [commandes d’entraînement](../training/) décrivent le fichier attendu.
+## Orchestration Airflow sous WSL2
+
+Depuis Ubuntu WSL, lancer `bash pipelinebigdata/airflow/start.sh`. Le script installe Airflow dans un environnement séparé et utilise le noyau Jupyter `xauusd-spark` déjà configuré pour les notebooks. Pour un interpréteur Spark installé ailleurs, définir `XAUUSD_SPARK_PYTHON` avec le chemin absolu de son exécutable Python. Le compte qui lance Airflow doit voir le noyau `xauusd-spark` dans ses noyaux Jupyter.
+
+Ouvrir [Airflow](http://localhost:8080), puis le DAG `xauusd_pipeline`. L’identifiant local est `admin` et le mot de passe généré se trouve dans `~/.local/share/xauusd-airflow/simple_auth_manager_passwords.json.generated`. Si Airflow est déjà lancé en tant que service, accéder directement à cette adresse.
+
+- **Trigger** démarre un run manuel. Les paramètres `FULL` et `notebooks` reprennent le calcul historique existant. Le mode `TEST` lance un essai sur les jeux de test des notebooks, et le mode `PILOT` prend deux dates. Le paramètre `dataset_options` transmet les options JSON au Dataset Builder.
+- **Grid**, **Graph** et **Logs** affichent l’état, les durées, les erreurs et les messages de progression de chaque étape. Les rapports d’analyse restent dans le dossier `outputs/<run>/reports/` de chaque étape.
+- Mettre le DAG en pause suspend la planification des prochaines tâches. Une tâche Spark déjà lancée peut continuer jusqu’à sa fin. Réactiver le DAG pour laisser la suite démarrer.
+- Après une erreur, Airflow retente la tâche deux fois. Si les tentatives sont épuisées, sélectionner **Clear** sur la tâche en échec et inclure les tâches aval bloquées pour relancer la suite dans le même run Airflow.
+- Une tâche relancée réexécute son notebook et réutilise les checkpoints compatibles. Bronze reprend au premier mois incomplet et réutilise aussi les sorties Parquet déjà publiées pour ce mois. Conserver les paramètres, les entrées et les sorties du run. Exécuter un seul pipeline à la fois pour un même dossier de sortie, y compris depuis VS Code.
+- La base Airflow et les logs persistent dans `~/.local/share/xauusd-airflow`. Sur un poste où le service `xauusd-airflow` est installé, ouvrir Ubuntu WSL après une coupure et vérifier le service avec `systemctl --user status xauusd-airflow`. Vérifier ensuite le run en cours dans **Grid**. Une perte du disque exige une sauvegarde des métadonnées Airflow et des dossiers de données et de sorties.
+
+Cette installation utilise Airflow Standalone avec SQLite pour un poste WSL. Pour un serveur de production, utiliser une base PostgreSQL durable et des services supervisés.

@@ -15,6 +15,10 @@ import matplotlib.pyplot as plt
 from rapporter_verifications_bronze import number, table
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from pipelinebigdata.shared.layout import Layout
+
+
 def load(path):
     return json.loads(path.read_text(encoding='utf-8'))
 
@@ -44,17 +48,17 @@ def chart(august, before_jan, after_hist, nov_hours):
 
 
 def main(root, source, output):
-    repository = root / 'data'
-    bronze = root / 'data/source_runs'
-    hist = repository / 'recovered/autres_fournisseurs/histdata'
-    compare = load(repository / 'reports/comparaisons_verification.json')
+    layout = Layout(root, root / 'data', 'full_notebooks')
+    bronze = layout.input('source_runs')
+    hist = layout.input('recovered/autres_fournisseurs/histdata')
+    compare = load(layout.input('reports/comparaisons_verification.json'))
     winter = load(hist / '2021/01/comparaison_JForex_2021-01-05.json')
     summer = load(hist / '2025/08/comparaison_JForex_2025-08-05.json')
     august_audit = load(hist / '2025/08/audit_et_comparaison_2025-08.json')['month'][0]
     august_candidate = load(hist / '2025/08/XAUUSD_2025-08_HistData_prix_candidats.json')
     winter_local = load(hist / '2021/01/comparaison_local_2021-01-05.json')
     november = load(hist / '2026/11/inventaire_horloge_brute_2026-11.json')
-    late = load(repository / 'manifests/JForex_2026-11-23.audit.json')
+    late = load(layout.input('manifests/JForex_2026-11-23.audit.json'))
     late_hours = {h['hour']: h['ticks'] for h in late['requested_hours']}
     late_ticks = sum(late_hours.values())
     late_positive = sum(v > 0 for v in late_hours.values())
