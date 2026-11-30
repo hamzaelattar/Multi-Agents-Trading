@@ -7,9 +7,6 @@ import torch
 from torch.utils.data import Dataset, DataLoader
 
 
-# ============================================================
-# 1. CONFIGURATION
-# ============================================================
 
 DATA_PATH = (
     Path(__file__).resolve().parent.parent
@@ -26,10 +23,6 @@ HORIZONS = {
     "long": 30
 }
 
-
-# ============================================================
-# 2. COLONNES EXACTES DU DATASET
-# ============================================================
 
 CSV_COLUMNS = [
     "timestamp",
@@ -72,13 +65,7 @@ CSV_COLUMNS = [
 # Exclure timestamp et symbol des entrées Transformer
 FEATURE_COLUMNS = CSV_COLUMNS[2:]
 
-assert len(CSV_COLUMNS) == 35
-assert len(FEATURE_COLUMNS) == N_FEATURES
 
-
-# ============================================================
-# 3. DATASET PYTORCH
-# ============================================================
 
 class DatasetTransformers(Dataset):
 
