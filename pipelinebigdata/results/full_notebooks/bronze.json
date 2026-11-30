@@ -1,0 +1,37 @@
+{
+  "run": "full_notebooks",
+  "period_utc": {
+    "start": "2004-01-01",
+    "end_exclusive": "2026-11-24"
+  },
+  "stage": "bronze",
+  "checkpoints": {
+    "archive_integrity": {
+      "status": "complete",
+      "elapsed_run_seconds": 230.362
+    },
+    "bronze": {
+      "status": "complete",
+      "elapsed_run_seconds": 3734.774,
+      "chunks": 275,
+      "rows": 1352964568,
+      "source_counts": {
+        "carlos": 118938638,
+        "histdata": 472336326,
+        "historical_old": 432697436,
+        "historical_recent": 116077131,
+        "jforex": 922551,
+        "touhid": 211992486
+      }
+    },
+    "tests_bronze": {
+      "status": "complete",
+      "elapsed_run_seconds": 3769.162,
+      "passed": [
+        "inventory_unique",
+        "dates_ordered",
+        "row_balance"
+      ]
+    }
+  }
+}

@@ -1,0 +1,73 @@
+{
+  "run": "full_notebooks",
+  "period_utc": {
+    "start": "2004-01-01",
+    "end_exclusive": "2026-11-24"
+  },
+  "stage": "dataset_builder",
+  "checkpoints": {
+    "dataset": {
+      "status": "complete",
+      "elapsed_run_seconds": 170.294,
+      "rows": 1459785,
+      "splits": {
+        "test": 224421,
+        "train": 1020285,
+        "validation": 215079
+      },
+      "cutoffs": [
+        "2020-01-12 09:07:30",
+        "2023-06-19 03:33:45"
+      ],
+      "columns": 34,
+      "parquet_bytes": 271946977,
+      "split_details": [
+        {
+          "split": "test",
+          "observations": 224421,
+          "first_utc": "2023-06-19 03:35:00",
+          "last_utc": "2026-11-23 22:00:00"
+        },
+        {
+          "split": "train",
+          "observations": 1020285,
+          "first_utc": "2004-01-05 11:05:00",
+          "last_utc": "2020-01-10 22:00:00"
+        },
+        {
+          "split": "validation",
+          "observations": 215079,
+          "first_utc": "2020-01-13 00:40:00",
+          "last_utc": "2023-06-19 03:30:00"
+        }
+      ],
+      "features": [
+        "sma_5",
+        "sma_20",
+        "ema_5",
+        "ema_20",
+        "rsi_7",
+        "rsi_14",
+        "macd_5_13_4",
+        "atr_7",
+        "atr_14",
+        "bb_middle_20_2",
+        "tick_obv_delta_10",
+        "spread_bps"
+      ],
+      "scaler": "standard",
+      "lookback": 1
+    },
+    "tests_dataset": {
+      "status": "complete",
+      "elapsed_run_seconds": 247.25,
+      "passed": [
+        "chronology",
+        "closed_higher",
+        "no_window_crosses_split",
+        "finite_inputs",
+        "train_only_scaling"
+      ]
+    }
+  }
+}
