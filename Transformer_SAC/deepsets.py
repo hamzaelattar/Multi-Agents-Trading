@@ -12,10 +12,6 @@ class DeepSetsPositions(nn.Module):
     def __init__(self):
         super().__init__()
 
-        # Chaque position contient 2 valeurs :
-        # 1. Valeur actuelle en dollars
-        # 2. Prix d'achat
-
         self.phi = nn.Sequential(
             nn.Linear(2, 64),
             nn.GELU(),
@@ -29,67 +25,20 @@ class DeepSetsPositions(nn.Module):
             nn.GELU(),
             nn.Linear(64, 64)
         )
-
-    # ========================================================
-    # 2. FORWARD
-    # ========================================================
-
     def forward(self, positions, mask):
 
-        # positions : (batch, N, 2)
-        # mask : (batch, N)
-        #
-        # N = nombre maximal de positions représentées
-        # mask = True pour une position réelle
-        # mask = False pour un emplacement vide
-
-        if positions.ndim != 3 or positions.shape[-1] != 2:
-            raise ValueError(
-                "positions doit avoir la forme (batch, N, 2)"
-            )
-
-        if mask.shape != positions.shape[:2]:
-            raise ValueError(
-                "mask doit avoir la forme (batch, N)"
-            )
-
-        if mask.dtype != torch.bool:
-            raise ValueError(
-                "mask doit être de type bool"
-            )
-
-        # ----------------------------------------------------
-        # A. Encoder chaque position
-        # ----------------------------------------------------
 
         h = self.phi(positions)
 
-        # h : (batch, N, 64)
 
-        # ----------------------------------------------------
-        # B. Ignorer les positions vides
-        # ----------------------------------------------------
+        h = h * mask.unsqueeze(-1).to(h.dtype) # ( 1 , 3 , 64))
 
-        h = h * mask.unsqueeze(-1).to(h.dtype)
 
-        # ----------------------------------------------------
-        # C. Agrégation par somme
-        # ----------------------------------------------------
+        h = h.sum(dim=1) # (1 ,64)
 
-        h = h.sum(dim=1)
-
-        # h : (batch, 64)
-
-        # ----------------------------------------------------
-        # D. Réseau Rho
-        # ----------------------------------------------------
 
         h_positions = self.rho(h)
 
-        # h_positions : (batch, 64)
-
-        # Si aucune position n'est ouverte,
-        # retourner exactement un vecteur nul.
 
         a_des_positions = mask.any(
             dim=1, keepdim=True

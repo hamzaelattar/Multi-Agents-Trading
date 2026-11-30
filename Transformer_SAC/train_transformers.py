@@ -8,10 +8,6 @@ from .transformers import TroisTransformers
 from .dataset_transformers import charger_datasets
 
 
-# ============================================================
-# 1. CONFIGURATION
-# ============================================================
-
 EPOCHS = 1
 BATCH_SIZE = 32
 LEARNING_RATE = 0.0001
