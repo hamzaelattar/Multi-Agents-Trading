@@ -3,9 +3,6 @@ import torch
 import torch.nn as nn
 
 
-# ============================================================
-# 1. ARCHITECTURE DEEPSETS
-# ============================================================
 
 class DeepSetsPositions(nn.Module):
 
