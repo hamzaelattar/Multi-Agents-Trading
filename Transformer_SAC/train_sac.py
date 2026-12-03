@@ -1,35 +1,171 @@
+
 import torch
 import numpy as np
+import mlflow
+import argparse
+import os
+import pickle
+import random
+import shutil
+import tempfile
+
+import stable_baselines3
+
+from pathlib import Path
 
 from stable_baselines3 import SAC
+from stable_baselines3.common.callbacks import BaseCallback
 
 from .environment import TradingEnvSAC
 from .feature_extractor import TradingFeatureExtractor
-from .dataset_transformers import charger_datasets, HORIZONS
-from pathlib import Path
-from stable_baselines3.common.callbacks import BaseCallback
-import mlflow
+from .dataset_transformers import charger_datasets, HORIZONS, DATA_PATH
 
+
+EPISODE_STEPS = 8192
+LEARNING_STARTS = 10_000
+BUFFER_SIZE = 100_000
+BATCH_SIZE = 256
+TRAIN_FREQ = 32
+GRADIENT_STEPS = 1
+LEARNING_RATE = 3e-4
+GAMMA = 0.99
+TAU = 0.005
+LOG_FREQ = 512
+EVAL_FREQ = 200_000
+N_VALIDATION_BLOCKS = 8
+SEED = 42
+CHECKPOINT_EVERY = 5
+CHECKPOINTS_TO_KEEP = 2
+CHECKPOINT_ROOT = Path(__file__).resolve().parent.parent / "checkpoints_sac"
 
 
 policy_kwargs = dict(
-
     features_extractor_class=TradingFeatureExtractor,
-
     share_features_extractor=False,
-
     net_arch=dict(
         pi=[256, 256],
         qf=[256, 256]
     ),
-
     activation_fn=torch.nn.ReLU
 )
 
 
+class TradingEnvParBlocs(TradingEnvSAC):
+
+    def __init__(self, *args, episode_steps=8192, **kwargs):
+
+        super().__init__(*args, **kwargs)
+
+        self.episode_steps = episode_steps
+
+        self.debut_train = self.debut
+        self.fin_train = self.fin
+
+        self.total_decisions = (
+            self.fin_train - self.debut_train - 1
+        )
+
+        self.blocs = []
+
+        for debut_bloc in range(
+            self.debut_train,
+            self.fin_train - 1,
+            self.episode_steps
+        ):
+
+            fin_bloc = min(
+                debut_bloc + self.episode_steps + 1,
+                self.fin_train
+            )
+
+            self.blocs.append(
+                (debut_bloc, fin_bloc)
+            )
+
+        if not self.blocs:
+            raise ValueError("Aucun bloc disponible.")
+
+        self.rng = np.random.default_rng(SEED)
+
+        self.ordre_blocs = []
+        self.numero_bloc = 0
+        self.episodes_termines = 0
+
+    def reset(self, *, seed=None, options=None):
+
+        if seed is not None:
+
+            self.rng = np.random.default_rng(seed)
+            self.ordre_blocs = []
+            self.numero_bloc = 0
+            self.episodes_termines = 0
+
+        if self.numero_bloc >= len(self.ordre_blocs):
+
+            self.ordre_blocs = self.rng.permutation(
+                len(self.blocs)
+            ).tolist()
+
+            self.numero_bloc = 0
+
+        indice_bloc = self.ordre_blocs[self.numero_bloc]
+
+        self.debut, self.fin = self.blocs[indice_bloc]
+
+        self.numero_bloc += 1
+
+        return super().reset(
+            seed=seed,
+            options=options
+        )
 
 
-def creer_env(dataset):
+    def step(self, action):
+
+        resultat = super().step(action)
+
+        if resultat[2] or resultat[3]:
+            self.episodes_termines += 1
+
+        return resultat
+
+    def sauvegarder_etat(self):
+
+        return {
+            "debut": self.debut,
+            "fin": self.fin,
+            "t": self.t,
+            "steps": self.steps,
+            "done": self.done,
+            "portfolio": self.portfolio,
+            "ordre_blocs": self.ordre_blocs,
+            "numero_bloc": self.numero_bloc,
+            "episodes_termines": self.episodes_termines,
+            "rng": self.rng.bit_generator.state,
+            "np_random": self.np_random.bit_generator.state,
+            "action_rng": self.action_space.np_random.bit_generator.state
+        }
+
+    def restaurer_etat(self, etat):
+
+        for nom in (
+            "debut", "fin", "t", "steps", "done", "portfolio",
+            "ordre_blocs", "numero_bloc", "episodes_termines"
+        ):
+            setattr(self, nom, etat[nom])
+
+        self.rng.bit_generator.state = etat["rng"]
+        self.np_random.bit_generator.state = etat["np_random"]
+        self.action_space.np_random.bit_generator.state = etat["action_rng"]
+
+        if (self.debut, self.fin) not in self.blocs:
+            raise ValueError("Bloc sauvegardé incompatible.")
+
+        if not self.debut <= self.t < self.fin - 1 or self.done:
+            raise ValueError("État de l'environnement invalide pour la reprise.")
+
+
+def creer_env(dataset, entrainement=False):
 
     features = dataset.features
 
@@ -45,7 +181,7 @@ def creer_env(dataset):
         + 1
     )
 
-    env = TradingEnvSAC(
+    parametres = dict(
         features=features,
         open_prices=open_prices,
         close_prices=close_prices,
@@ -57,20 +193,48 @@ def creer_env(dataset):
         slippage=0.0005
     )
 
+    if entrainement:
+
+        env = TradingEnvParBlocs(
+            **parametres,
+            episode_steps=EPISODE_STEPS
+        )
+
+    else:
+
+        env = TradingEnvSAC(**parametres)
+
     return env
-
-
 
 
 def preparer_environnements():
 
     train, validation, test = charger_datasets()
 
-    env_train = creer_env(train)
+    env_train = creer_env(
+        train,
+        entrainement=True
+    )
 
     env_val = creer_env(validation)
 
     env_test = creer_env(test)
+
+    print("\n=== ENVIRONNEMENTS ===")
+
+    print("Décisions Train :", env_train.total_decisions)
+    print("Nombre de blocs Train :", len(env_train.blocs))
+    print("Taille maximale épisode :", EPISODE_STEPS)
+
+    print(
+        "Décisions Validation :",
+        env_val.fin - env_val.debut - 1
+    )
+
+    print(
+        "Décisions Test :",
+        env_test.fin - env_test.debut - 1
+    )
 
     return env_train, env_val, env_test
 
@@ -84,7 +248,10 @@ class SACWithMLflow(SAC):
             batch_size=batch_size
         )
 
-        if self.num_timesteps % 500 == 0:
+        if (
+            self.num_timesteps % LOG_FREQ == 0
+            and mlflow.active_run() is not None
+        ):
 
             metrics = {}
 
@@ -104,6 +271,7 @@ class SACWithMLflow(SAC):
                     )
 
             if metrics:
+
                 mlflow.log_metrics(
                     metrics,
                     step=self.num_timesteps
@@ -112,30 +280,31 @@ class SACWithMLflow(SAC):
 
 def creer_agent_sac(env_train):
 
-    model = SAC(
+    model = SACWithMLflow(
         policy="MultiInputPolicy",
         env=env_train,
         policy_kwargs=policy_kwargs,
 
-        learning_rate=3e-4,
-        buffer_size=100_000,
-        learning_starts=1000,
-        batch_size=256,
+        learning_rate=LEARNING_RATE,
+        buffer_size=BUFFER_SIZE,
+        learning_starts=LEARNING_STARTS,
+        batch_size=BATCH_SIZE,
 
-        gamma=0.99,
-        tau=0.005,
+        gamma=GAMMA,
+        tau=TAU,
 
-        train_freq=1,
-        gradient_steps=1,
+        train_freq=TRAIN_FREQ,
+        gradient_steps=GRADIENT_STEPS,
 
         ent_coef="auto",
 
         verbose=1,
-        seed=42,
+        seed=SEED,
         device="cuda" if torch.cuda.is_available() else "cpu"
     )
 
     return model
+
 
 def enregistrer_parametres(model, env_train):
 
@@ -161,15 +330,22 @@ def enregistrer_parametres(model, env_train):
         "n_features": 33,
         "features_dim": 196,
 
+        "episode_steps": EPISODE_STEPS,
+        "nombre_blocs_train": len(env_train.blocs),
+        "total_decisions_train": env_train.total_decisions,
+        "shuffle_blocks": True,
+
         "freeze_transformers": True,
         "share_features_extractor": False,
 
         "actor_architecture": "256-256",
         "critic_architecture": "256-256",
 
-        "seed": 42,
+        "log_freq": LOG_FREQ,
+        "seed": SEED,
         "device": str(model.device)
     })
+
 
 def evaluer_agent(model, env):
 
@@ -206,13 +382,105 @@ def evaluer_agent(model, env):
         "n_transactions": info["n_transactions"]
     }
 
+
+def creer_blocs_validation(
+    env_val,
+    nombre_blocs=N_VALIDATION_BLOCKS,
+    taille_bloc=EPISODE_STEPS
+):
+
+    debut = env_val.debut
+    fin = env_val.fin
+
+    total_decisions = fin - debut - 1
+
+    if total_decisions <= 0:
+        raise ValueError("Validation vide.")
+
+    taille_bloc = min(
+        taille_bloc,
+        total_decisions
+    )
+
+    nombre_blocs = min(
+        nombre_blocs,
+        total_decisions // taille_bloc
+    )
+
+    debuts = np.linspace(
+        debut,
+        fin - taille_bloc - 1,
+        num=nombre_blocs,
+        dtype=np.int64
+    )
+
+    blocs = []
+
+    for debut_bloc in debuts:
+
+        blocs.append((
+            int(debut_bloc),
+            int(debut_bloc + taille_bloc + 1)
+        ))
+
+    return blocs
+
+
+def evaluer_validation(model, env_val, blocs):
+
+    resultats = []
+
+    debut_original = env_val.debut
+    fin_original = env_val.fin
+
+    try:
+
+        for debut_bloc, fin_bloc in blocs:
+
+            env_val.debut = debut_bloc
+            env_val.fin = fin_bloc
+
+            resultat = evaluer_agent(
+                model,
+                env_val
+            )
+
+            resultats.append(resultat)
+
+    finally:
+
+        env_val.debut = debut_original
+        env_val.fin = fin_original
+
+    return {
+
+        "total_reward": float(np.mean([
+            r["total_reward"] for r in resultats
+        ])),
+
+        "equity_finale": float(np.mean([
+            r["equity_finale"] for r in resultats
+        ])),
+
+        "rendement": float(np.mean([
+            r["rendement"] for r in resultats
+        ])),
+
+        "n_transactions": int(sum(
+            r["n_transactions"] for r in resultats
+        ))
+    }
+
+
 class ValidationCallback(BaseCallback):
 
     def __init__(
         self,
         env_val,
-        eval_freq=5000,
-        save_path="checkpoints_sac"
+        eval_freq=EVAL_FREQ,
+        save_path="checkpoints_sac",
+        nombre_blocs=N_VALIDATION_BLOCKS,
+        taille_bloc=EPISODE_STEPS
     ):
 
         super().__init__()
@@ -221,97 +489,518 @@ class ValidationCallback(BaseCallback):
         self.eval_freq = eval_freq
 
         self.save_path = Path(save_path)
-        self.save_path.mkdir(parents=True, exist_ok=True)
+
+        self.save_path.mkdir(
+            parents=True,
+            exist_ok=True
+        )
+
+        self.blocs_validation = creer_blocs_validation(
+            env_val,
+            nombre_blocs,
+            taille_bloc
+        )
 
         self.best_rendement = -float("inf")
 
-    def _on_step(self):
+        self.derniere_validation = -1
 
-        if self.num_timesteps % self.eval_freq == 0:
+    def valider(self):
 
-            resultats = evaluer_agent(
-                self.model,
-                self.env_val
+        resultats = evaluer_validation(
+            self.model,
+            self.env_val,
+            self.blocs_validation
+        )
+
+        rendement = resultats["rendement"]
+
+        mlflow.log_metrics({
+
+            "val_reward": resultats["total_reward"],
+            "val_equity": resultats["equity_finale"],
+            "val_rendement": rendement,
+            "val_transactions": resultats["n_transactions"]
+
+        }, step=self.num_timesteps)
+
+        print("\n=== VALIDATION ===")
+        print("Timestep :", self.num_timesteps)
+        print("Equity moyenne :", resultats["equity_finale"])
+        print("Reward moyenne :", resultats["total_reward"])
+        print("Rendement moyen :", rendement * 100, "%")
+        print("Transactions :", resultats["n_transactions"])
+
+        if rendement > self.best_rendement:
+
+            self.best_rendement = rendement
+
+            sauvegarder_modele_atomique(
+                self.model, self.save_path / "best_sac.zip"
             )
 
-            rendement = resultats["rendement"]
-            mlflow.log_metrics({
+            print("Nouveau meilleur modèle sauvegardé !")
 
-                                    "val_reward": resultats["total_reward"],
+        self.derniere_validation = self.num_timesteps
 
-                                    "val_equity": resultats["equity_finale"],
-
-                                    "val_rendement": rendement,
-
-                                    "val_transactions": resultats["n_transactions"]
-
-                                }, step=self.num_timesteps)
-
-            print("\n=== VALIDATION ===")
-            print("Timestep :", self.num_timesteps)
-            print("Equity :", resultats["equity_finale"])
-            print("Reward :", resultats["total_reward"])
-            print("Rendement :", rendement * 100, "%")
-            print("Transactions :", resultats["n_transactions"])
-
-            # Sauvegarder le meilleur modèle
-            if rendement > self.best_rendement:
-
-                self.best_rendement = rendement
-
-                self.model.save(
-                    str(self.save_path / "best_sac")
-                )
-
-                print("Nouveau meilleur modèle sauvegardé !")
+    def _on_step(self):
 
         return True
+
+    def _on_rollout_start(self):
+
+        if (
+            self.num_timesteps > 0
+            and self.num_timesteps // self.eval_freq
+            > max(0, self.derniere_validation) // self.eval_freq
+        ):
+
+            self.valider()
+
+    def _on_training_end(self):
+
+        if self.derniere_validation != self.num_timesteps:
+
+            self.valider()
+
+
+
+def sauvegarder_modele_atomique(model, chemin):
+
+    chemin = Path(chemin)
+    temporaire = chemin.with_name(chemin.stem + ".tmp.zip")
+    model.save(str(temporaire))
+    synchroniser_fichier(temporaire)
+    os.replace(temporaire, chemin)
+
+
+def synchroniser_fichier(chemin):
+
+    with open(chemin, "rb+") as fichier:
+        os.fsync(fichier.fileno())
+
+
+def signature_donnees(env_train):
+
+    fichier = Path(DATA_PATH).resolve()
+    stat = fichier.stat()
+
+    return {
+        "data_path": str(fichier),
+        "data_size": stat.st_size,
+        "data_mtime_ns": stat.st_mtime_ns,
+        "features_shape": env_train.features.shape,
+        "debut": env_train.debut_train,
+        "fin": env_train.fin_train,
+        "episode_steps": env_train.episode_steps,
+        "capital_initial": env_train.capital_initial,
+        "max_positions": env_train.max_positions,
+        "frais": env_train.frais,
+        "slippage": env_train.slippage,
+        "sb3_version": stable_baselines3.__version__
+    }
+
+
+def etat_aleatoire(model):
+
+    return {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch": torch.get_rng_state().cpu(),
+        "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+        "action_space": model.action_space.np_random.bit_generator.state
+    }
+
+
+def restaurer_aleatoire(model, etat):
+
+    random.setstate(etat["python"])
+    np.random.set_state(etat["numpy"])
+    torch.set_rng_state(etat["torch"].cpu())
+
+    if etat["cuda"] is not None and torch.cuda.is_available():
+        if len(etat["cuda"]) == torch.cuda.device_count():
+            torch.cuda.set_rng_state_all([x.cpu() for x in etat["cuda"]])
+        else:
+            print("Attention : configuration CUDA différente.")
+
+    model.action_space.np_random.bit_generator.state = etat["action_space"]
+
+
+def lister_checkpoints(save_path):
+
+    return sorted(
+        (p for p in Path(save_path).glob("checkpoint_*")
+         if p.is_dir() and p.name.removeprefix("checkpoint_").isdigit()),
+        key=lambda p: int(p.name.removeprefix("checkpoint_")),
+        reverse=True
+    )
+
+
+class CheckpointCallback(BaseCallback):
+
+    def __init__(self, env_train, validation, save_path, configuration):
+
+        super().__init__()
+        self.env_train = env_train
+        self.validation = validation
+        self.save_path = Path(save_path)
+        self.configuration = configuration
+        self.derniers_episodes = 0
+        self.dernier_timestep = -1
+
+    def sauvegarder(self):
+
+        if self.dernier_timestep == self.num_timesteps:
+            return
+
+        destination = self.save_path / f"checkpoint_{self.num_timesteps:012d}"
+
+        if destination.exists():
+            raise FileExistsError(destination)
+
+        temporaire = Path(tempfile.mkdtemp(
+            prefix=".checkpoint_tmp_", dir=self.save_path
+        ))
+
+        try:
+            monitor = self.model.get_env().envs[0]
+
+            self.model.save(str(temporaire / "model.zip"))
+            self.model.save_replay_buffer(str(temporaire / "replay_buffer.pkl"))
+
+            meilleur = self.save_path / "best_sac.zip"
+
+            if meilleur.is_file():
+                shutil.copyfile(meilleur, temporaire / "best_sac.zip")
+
+            etat = {
+                "version": 1,
+                "run_id": self.configuration["run_id"],
+                "configuration": self.configuration,
+                "signature": signature_donnees(self.env_train),
+                "num_timesteps": self.num_timesteps,
+                "n_updates": self.model._n_updates,
+                "env": self.env_train.sauvegarder_etat(),
+                "monitor": {
+                    nom: getattr(monitor, nom)
+                    for nom in (
+                        "rewards", "needs_reset", "total_steps",
+                        "episode_returns", "episode_lengths",
+                        "episode_times", "current_reset_info"
+                    )
+                },
+                "aleatoire": etat_aleatoire(self.model),
+                "best_rendement": self.validation.best_rendement,
+                "derniere_validation": self.validation.derniere_validation,
+                "blocs_validation": self.validation.blocs_validation,
+                "fichiers": {
+                    p.name: p.stat().st_size
+                    for p in temporaire.iterdir() if p.is_file()
+                }
+            }
+
+            with open(temporaire / "training_state.pkl", "wb") as fichier:
+                pickle.dump(etat, fichier, protocol=pickle.HIGHEST_PROTOCOL)
+                fichier.flush()
+                os.fsync(fichier.fileno())
+
+            for chemin in temporaire.iterdir():
+                synchroniser_fichier(chemin)
+
+            os.replace(temporaire, destination)
+
+        except BaseException:
+            shutil.rmtree(temporaire, ignore_errors=True)
+            raise
+
+        self.derniers_episodes = self.env_train.episodes_termines
+        self.dernier_timestep = self.num_timesteps
+
+        print("Checkpoint sauvegardé :", destination)
+
+        for ancien in lister_checkpoints(self.save_path)[CHECKPOINTS_TO_KEEP:]:
+            shutil.rmtree(ancien, ignore_errors=True)
+
+    def _on_step(self):
+
+        return True
+
+    def _on_rollout_start(self):
+
+        if (
+            self.env_train.episodes_termines - self.derniers_episodes
+            >= self.configuration["checkpoint_every"]
+        ):
+            self.sauvegarder()
+
+    def _on_training_end(self):
+
+        self.sauvegarder()
+
+
+def lire_etat_checkpoint(chemin):
+
+    with open(chemin / "training_state.pkl", "rb") as fichier:
+        etat = pickle.load(fichier)
+
+    if etat["version"] != 1:
+        raise ValueError("Version du checkpoint incompatible.")
+
+    for nom in ("model.zip", "replay_buffer.pkl"):
+        if nom not in etat["fichiers"]:
+            raise ValueError(f"Fichier manquant : {nom}")
+
+    for nom, taille in etat["fichiers"].items():
+        if (chemin / nom).stat().st_size != taille or taille <= 0:
+            raise ValueError(f"Checkpoint incomplet : {nom}")
+
+    if int(chemin.name.removeprefix("checkpoint_")) != etat["num_timesteps"]:
+        raise ValueError("Timestep du checkpoint incohérent.")
+
+    return etat
+
+
+def charger_checkpoint(env_train, save_path):
+
+    erreurs = []
+
+    for chemin in lister_checkpoints(save_path):
+
+        model = None
+
+        try:
+            etat = lire_etat_checkpoint(chemin)
+
+            if etat["signature"] != signature_donnees(env_train):
+                raise ValueError("Dataset, configuration ou version SB3 modifié.")
+
+            if etat["run_id"] != Path(save_path).name:
+                raise ValueError("Identifiant MLflow incompatible.")
+
+            model = SACWithMLflow.load(
+                str(chemin / "model.zip"),
+                env=env_train,
+                device="cuda" if torch.cuda.is_available() else "cpu",
+                force_reset=False
+            )
+
+            model.load_replay_buffer(str(chemin / "replay_buffer.pkl"))
+
+            if (model.num_timesteps != etat["num_timesteps"]
+                or model._n_updates != etat["n_updates"]):
+                raise ValueError("Compteurs SAC incohérents.")
+
+            env_train.restaurer_etat(etat["env"])
+
+            observation = env_train.observation()
+
+            if model._last_obs is None or any(
+                not np.array_equal(model._last_obs[nom][0], valeur)
+                for nom, valeur in observation.items()
+            ):
+                raise ValueError("Observation sauvegardée incohérente.")
+
+            vec_env = model.get_env()
+            monitor = vec_env.envs[0]
+
+            for nom, valeur in etat["monitor"].items():
+                setattr(monitor, nom, valeur)
+
+            vec_env._reset_seeds()
+
+            restaurer_aleatoire(model, etat["aleatoire"])
+
+            print("Checkpoint chargé :", chemin)
+
+            return model, etat, chemin
+
+        except Exception as erreur:
+            erreurs.append(f"{chemin.name}: {erreur}")
+            print("Checkpoint ignoré :", erreurs[-1])
+            del model
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    raise RuntimeError(
+        "Aucun checkpoint valide. " + " | ".join(erreurs)
+    )
+
+
+def creer_callbacks(env_train, env_val, save_path, configuration):
+
+    validation = ValidationCallback(
+        env_val=env_val,
+        eval_freq=configuration["eval_freq"],
+        save_path=save_path,
+        nombre_blocs=configuration["nombre_blocs_validation"],
+        taille_bloc=configuration["taille_bloc_validation"]
+    )
+
+    checkpoint = CheckpointCallback(
+        env_train, validation, save_path, configuration
+    )
+
+    return validation, checkpoint
+
+
+def terminer_entrainement(model, save_path):
+
+    sauvegarder_modele_atomique(model, save_path / "final_sac.zip")
+
+    for nom in ("best_sac.zip", "final_sac.zip"):
+        fichier = save_path / nom
+        if fichier.is_file():
+            mlflow.log_artifact(str(fichier), artifact_path="models")
+
+    print("\nENTRAINEMENT TERMINÉ")
+
 
 def entrainer_agent(
     env_train,
     env_val,
-    total_timesteps=100_000
+    total_timesteps=None,
+    eval_freq=EVAL_FREQ,
+    nombre_blocs_validation=N_VALIDATION_BLOCKS,
+    taille_bloc_validation=EPISODE_STEPS,
+    checkpoint_every=CHECKPOINT_EVERY
 ):
+
+    if total_timesteps is None:
+        total_timesteps = env_train.total_decisions
+
+    if min(total_timesteps, eval_freq, nombre_blocs_validation,
+           taille_bloc_validation, checkpoint_every) <= 0:
+        raise ValueError("Les paramètres doivent être strictement positifs.")
 
     mlflow.set_experiment("Transformer_SAC")
 
     with mlflow.start_run() as run:
 
-        # 1. Initialiser SAC
         model = creer_agent_sac(env_train)
-
-        # 2. Enregistrer les hyperparamètres
         enregistrer_parametres(model, env_train)
 
-        mlflow.log_param(
-            "total_timesteps", total_timesteps
+        configuration = {
+            "run_id": run.info.run_id,
+            "total_timesteps": total_timesteps,
+            "eval_freq": eval_freq,
+            "nombre_blocs_validation": nombre_blocs_validation,
+            "taille_bloc_validation": taille_bloc_validation,
+            "checkpoint_every": checkpoint_every
+        }
+
+        mlflow.log_params({
+            k: v for k, v in configuration.items() if k != "run_id"
+        })
+
+        save_path = CHECKPOINT_ROOT / run.info.run_id
+        validation, checkpoint = creer_callbacks(
+            env_train, env_val, save_path, configuration
         )
 
-        # 3. Créer le dossier de sauvegarde
-        save_path = Path("checkpoints_sac") / run.info.run_id
+        print("Run MLflow :", run.info.run_id)
+        print("Dossier :", save_path)
 
-        # 4. Initialiser le Callback
-        callback = ValidationCallback(
-            env_val=env_val,
-            eval_freq=5000,
-            save_path=save_path
-        )
+        try:
+            model.learn(
+                total_timesteps=total_timesteps,
+                callback=[validation, checkpoint]
+            )
+        except KeyboardInterrupt:
+            print("\nEntraînement interrompu. Reprendre depuis le dernier checkpoint complet.")
+            print("Run MLflow :", run.info.run_id)
+            raise
 
-        # 5. Lancer l'entraînement
-        model.learn(
-            total_timesteps=total_timesteps,
-            callback=callback
-        )
-
-        # 6. Sauvegarder le modèle final
-        model.save(str(save_path / "final_sac"))
-
-        # 7. Enregistrer les modèles dans MLflow
-        mlflow.log_artifacts(
-            str(save_path),
-            artifact_path="models"
-        )
-
-        print("\nENTRAINEMENT TERMINÉ")
+        terminer_entrainement(model, save_path)
 
     return model
+
+
+def reprendre_entrainement(env_train, env_val, run_id):
+
+    if Path(run_id).name != run_id or run_id in (".", ".."):
+        raise ValueError("Indique uniquement l'identifiant du run MLflow.")
+
+    save_path = CHECKPOINT_ROOT / run_id
+    model, etat, chemin = charger_checkpoint(env_train, save_path)
+    configuration = etat["configuration"]
+
+    validation, checkpoint = creer_callbacks(
+        env_train, env_val, save_path, configuration
+    )
+
+    validation.best_rendement = etat["best_rendement"]
+    validation.derniere_validation = etat["derniere_validation"]
+    validation.blocs_validation = etat["blocs_validation"]
+    checkpoint.derniers_episodes = env_train.episodes_termines
+    checkpoint.dernier_timestep = model.num_timesteps
+
+    meilleur = save_path / "best_sac.zip"
+    if (chemin / "best_sac.zip").is_file():
+        temporaire = save_path / "best_sac.restore.zip"
+        shutil.copyfile(chemin / "best_sac.zip", temporaire)
+        os.replace(temporaire, meilleur)
+    elif meilleur.exists():
+        meilleur.unlink()
+
+    for ancien in lister_checkpoints(save_path):
+        if int(ancien.name.removeprefix("checkpoint_")) > model.num_timesteps:
+            ancien.rename(ancien.with_name("invalide_" + ancien.name + "_" + os.urandom(4).hex()))
+
+    restant = max(0, configuration["total_timesteps"] - model.num_timesteps)
+
+    print("Timesteps récupérés :", model.num_timesteps)
+    print("Épisodes terminés :", env_train.episodes_termines)
+    print("Timesteps restants :", restant)
+
+    with mlflow.start_run(run_id=run_id):
+
+        restaurer_aleatoire(model, etat["aleatoire"])
+
+        if restant > 0:
+            try:
+                model.learn(
+                    total_timesteps=restant,
+                    reset_num_timesteps=False,
+                    callback=[validation, checkpoint]
+                )
+            except KeyboardInterrupt:
+                print("\nEntraînement interrompu. Dernier checkpoint complet conservé.")
+                raise
+
+        terminer_entrainement(model, save_path)
+
+    return model
+
+
+if __name__ == "__main__":
+
+    parser = argparse.ArgumentParser()
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--full", action="store_true")
+    mode.add_argument("--resume", metavar="RUN_ID")
+    args = parser.parse_args()
+
+    env_train, env_val, env_test = preparer_environnements()
+
+    if args.resume:
+        model = reprendre_entrainement(env_train, env_val, args.resume)
+
+    elif args.full:
+        model = entrainer_agent(
+            env_train,
+            env_val,
+            total_timesteps=env_train.total_decisions
+        )
+
+    else:
+        model = entrainer_agent(
+            env_train,
+            env_val,
+            total_timesteps=20_000,
+            eval_freq=10_000,
+            nombre_blocs_validation=2,
+            taille_bloc_validation=512,
+            checkpoint_every=1
+        )
