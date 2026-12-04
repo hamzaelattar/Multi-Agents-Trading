@@ -32,10 +32,6 @@ MAX_CONTEXT = 512
 
 class KronosEncoder:
 
-    # ========================================================
-    # 2. CHARGEMENT DU MODELE
-    # ========================================================
-
     def __init__(self, device=None):
 
         self.device = device or (
@@ -59,9 +55,7 @@ class KronosEncoder:
         self.model.requires_grad_(False)
 
 
-    # ========================================================
-    # 3. PREPARATION DES DONNEES
-    # ========================================================
+
 
     def preparer(self, market, timestamps):
 
@@ -123,9 +117,7 @@ class KronosEncoder:
         )
 
 
-    # ========================================================
-    # 4. EXTRACTION DE LA REPRESENTATION LATENTE
-    # ========================================================
+
 
     @torch.no_grad()
     def extraire_latent(self, x, x_stamp):
@@ -146,9 +138,7 @@ class KronosEncoder:
         return latent
 
 
-    # ========================================================
-    # 5. GENERATION DES SCENARIOS FUTURS
-    # ========================================================
+
 
     @torch.no_grad()
     def generer_scenarios(
