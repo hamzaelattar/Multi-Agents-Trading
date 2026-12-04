@@ -1,0 +1,133 @@
+
+import torch
+import torch.nn as nn
+
+
+
+class DeepSetsPositions(nn.Module):
+
+    def __init__(self):
+        super().__init__()
+
+        self.phi = nn.Sequential(
+            nn.Linear(2, 64),
+            nn.GELU(),
+            nn.Linear(64, 64),
+            nn.GELU()
+        )
+
+        # Réseau après l'agrégation
+        self.rho = nn.Sequential(
+            nn.Linear(64, 64),
+            nn.GELU(),
+            nn.Linear(64, 64)
+        )
+    def forward(self, positions, mask):
+
+
+        h = self.phi(positions)
+
+
+        h = h * mask.unsqueeze(-1).to(h.dtype) # ( 1 , 3 , 64))
+
+
+        h = h.sum(dim=1) # (1 ,64)
+
+
+        h_positions = self.rho(h)
+
+
+        a_des_positions = mask.any(
+            dim=1, keepdim=True
+        )
+
+        h_positions = torch.where(
+            a_des_positions,
+            h_positions,
+            torch.zeros_like(h_positions)
+        )
+
+        return h_positions
+
+
+# ============================================================
+# 3. TEST
+# ============================================================
+
+if __name__ == "__main__":
+
+    model = DeepSetsPositions()
+    model.eval()
+
+    # Deux exemples de portefeuilles
+    # Trois emplacements possibles par portefeuille
+
+    positions = torch.tensor(
+        [
+            # Portefeuille 1 : 2 positions ouvertes
+            [
+                [500.0, 4200.0],
+                [300.0, 4230.0],
+                [0.0, 0.0]
+            ],
+
+            # Portefeuille 2 : aucune position
+            [
+                [0.0, 0.0],
+                [0.0, 0.0],
+                [0.0, 0.0]
+            ]
+        ],
+        dtype=torch.float32
+    )
+
+    # True = position existante
+    # False = emplacement vide
+
+    mask = torch.tensor(
+        [
+            [True, True, False],
+            [False, False, False]
+        ],
+        dtype=torch.bool
+    )
+
+    with torch.no_grad():
+        h_positions = model(positions, mask)
+
+    print("\n=== TEST DEEPSETS ===")
+
+    print("Positions :", positions.shape)
+    print("Mask :", mask.shape)
+    print("H_positions :", h_positions.shape)
+
+    print("\nPortefeuille 1 :")
+    print(h_positions[0, :5])
+
+    print("\nPortefeuille 2 (vide) :")
+    print(h_positions[1, :5])
+
+    assert h_positions.shape == (2, 64)
+
+    assert torch.all(h_positions[1] == 0)
+
+    # Vérifier que changer l'ordre des positions
+    # ne change pas la représentation finale.
+
+    positions_inversees = positions[:, [1, 0, 2], :]
+    mask_inverse = mask[:, [1, 0, 2]]
+
+    with torch.no_grad():
+        h_inverse = model(
+            positions_inversees,
+            mask_inverse
+        )
+
+    assert torch.allclose(
+        h_positions,
+        h_inverse,
+        atol=1e-4,
+        rtol=1e-5
+    )
+
+    print("\nDEEPSETS : OK")
