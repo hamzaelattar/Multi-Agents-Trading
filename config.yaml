@@ -1,0 +1,58 @@
+run:
+  seed: 42
+  device: auto
+  output: runs/kronos_joint
+  torch_threads: 4
+
+kronos:
+  chunk_size: 256
+  commit_every: 8
+
+environment:
+  capital_initial: 10000.0
+  max_positions: 20
+  frais: 0.001
+  slippage: 0.0005
+
+vae:
+  epochs: 30
+  batch_size: 256
+  learning_rate: 0.001
+  beta: 1.0
+
+qrdqn:
+  alpha: 0.05
+  risk_aversion: 0.30
+  buffer_size: 10000
+  learning_starts: 1000
+  learning_rate: 0.0001
+  batch_size: 64
+  train_freq: 4
+  gradient_steps: 1
+  gamma: 0.99
+  tau: 1.0
+  target_update_interval: 1000
+  exploration_fraction: 0.20
+  exploration_initial_eps: 1.0
+  exploration_final_eps: 0.05
+
+sac:
+  buffer_size: 5000
+  learning_starts: 1000
+  learning_rate: 0.0003
+  batch_size: 64
+  train_freq: 1
+  gradient_steps: 1
+  gamma: 0.99
+  tau: 0.005
+  target_update_interval: 1
+  ent_coef: auto
+
+joint:
+  total_timesteps: 500000
+  log_every: 500
+  checkpoint_every: 10000
+
+validation:
+  every: 50000
+  max_steps: null

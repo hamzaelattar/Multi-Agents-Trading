@@ -1,0 +1,5 @@
+# Additional dependencies for the existing Stable-Baselines3 2.9.2 environment.
+sb3-contrib==2.9.2
+einops==0.8.1
+huggingface-hub==0.33.1
+safetensors==0.6.2
