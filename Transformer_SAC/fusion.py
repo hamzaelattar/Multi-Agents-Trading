@@ -4,7 +4,7 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 
-from .transformers import TroisTransformers
+from .transformers import M1_CHECKPOINT_DIR, QuatreTransformers, TroisTransformers
 
 
 
@@ -23,13 +23,16 @@ class FusionTransformers(nn.Module):
     def __init__(
         self,
         pretrained=True,
-        freeze_transformers=True
+        freeze_transformers=True,
+        inclure_horizon_60=False,
     ):
         super().__init__()
 
         self.freeze_transformers = freeze_transformers
 
-        self.transformers = TroisTransformers()
+        self.noms = (*NOMS, "extra_long") if inclure_horizon_60 else NOMS
+        self.checkpoint_dir = M1_CHECKPOINT_DIR if inclure_horizon_60 else CHECKPOINT_DIR
+        self.transformers = QuatreTransformers() if inclure_horizon_60 else TroisTransformers()
 
         if pretrained:
             self.charger_checkpoints()
@@ -43,16 +46,16 @@ class FusionTransformers(nn.Module):
             self.transformers.eval()
 
         self.fusion = nn.Sequential(
-            nn.Linear(384, 128),
+            nn.Linear(128 * len(self.noms), 128),
             nn.GELU()
         )
 
     def charger_checkpoints(self):
 
-        for nom in NOMS:
+        for nom in self.noms:
 
             chemin = (
-                CHECKPOINT_DIR
+                self.checkpoint_dir
                 / f"transformer_{nom}_best.pt"
             )
 
@@ -96,7 +99,7 @@ class FusionTransformers(nn.Module):
                 "Entrée attendue : (batch, 50, 33)"
             )
 
-        # Exécuter les trois Transformers
+        # Exécuter les Transformers
         if self.freeze_transformers:
 
             with torch.no_grad():
@@ -105,20 +108,7 @@ class FusionTransformers(nn.Module):
         else:
             sorties = self.transformers(x)
 
-        # Récupérer les 3 représentations cachées
-        h_short = sorties["h_short"]
-        h_medium = sorties["h_medium"]
-        h_long = sorties["h_long"]
-
-        # Concaténation : (batch, 384)
-        h_concat = torch.cat(
-            [h_short, h_medium, h_long],
-            dim=-1
-        )
-
-        # Fusion : 384 -> 128 avec GELU
-        h_fusion = self.fusion(h_concat)
-
-        return h_fusion
+        h_concat = torch.cat([sorties[f"h_{nom}"] for nom in self.noms], dim=-1)
+        return self.fusion(h_concat)
 
 
