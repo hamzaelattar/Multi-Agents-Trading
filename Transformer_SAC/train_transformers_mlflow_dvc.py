@@ -13,15 +13,15 @@ from mlflow.entities import Metric
 import torch
 from torch.utils.data import DataLoader
 
-from .transformers import TroisTransformers
-from .dataset_transformers import charger_datasets, DATA_PATH
+from .transformers import M1_CHECKPOINT_DIR, QuatreTransformers
+from .dataset_transformers import M1_DATA_PATH, M1_HORIZONS as HORIZONS, charger_datasets_m1
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-METRICS_PATH = Path(__file__).resolve().parent / "metrics_transformers.json"
+METRICS_PATH = Path(__file__).resolve().parent / "metrics_transformers_m1_60.json"
 
-EPOCHS = 1
-BATCH_SIZE = 32
+EPOCHS = 20
+BATCH_SIZE = 64
 LEARNING_RATE = 0.0001
 
 # Fonction de perte
@@ -34,11 +34,11 @@ MAX_GRAD_NORM = 1.0
 # mettre 2 au lieu de None
 MAX_TRAIN_BATCHES = 2
 MAX_VAL_BATCHES = 2
+CHECKPOINT_EVERY_BATCHES = 100
+EARLY_STOPPING_PATIENCE = 5
 
 # Dossier pour sauvegarder les modèles
-CHECKPOINT_DIR = (
-    Path(__file__).resolve().parent / "checkpoints"
-)
+CHECKPOINT_DIR = M1_CHECKPOINT_DIR
 
 CHECKPOINT_DIR.mkdir(
     parents=True,
@@ -47,11 +47,6 @@ CHECKPOINT_DIR.mkdir(
 
 CHECKPOINT_REPRISE = CHECKPOINT_DIR / "transformers_dernier.pt"
 
-HORIZONS = {
-    "short": 5,
-    "medium": 15,
-    "long": 30
-}
 
 
 # ============================================================
@@ -113,11 +108,7 @@ def valider(
 
     model.eval()
 
-    erreurs = {
-        "short": 0.0,
-        "medium": 0.0,
-        "long": 0.0
-    }
+    erreurs = {nom: 0.0 for nom in HORIZONS}
 
     total_exemples = 0
 
@@ -138,7 +129,7 @@ def valider(
             for nom, valeur in targets.items()
         }
 
-        # Forward des trois Transformers
+        # Forward des quatre Transformers
         sorties = model(x)
 
         for nom in HORIZONS:
@@ -177,7 +168,15 @@ def sauvegarder_checkpoint(contenu, chemin):
             fichier.flush()
             os.fsync(fichier.fileno())
 
-        temporaire.replace(chemin)
+        # Sous Windows, un lecteur peut bloquer brièvement le remplacement.
+        for tentative in range(10):
+            try:
+                temporaire.replace(chemin)
+                break
+            except PermissionError as erreur:
+                if getattr(erreur, "winerror", None) not in (5, 32, 33) or tentative == 9:
+                    raise
+                time.sleep(min(0.1 * 2 ** tentative, 2.0))
     finally:
         temporaire.unlink(missing_ok=True)
 
@@ -226,13 +225,13 @@ def main():
     parser.add_argument("--nouveau", action="store_true", help="Démarrer un nouveau run")
     args = parser.parse_args()
 
-    # MLflow : une exécution commune aux trois Transformers
+    # MLflow : une exécution commune aux quatre Transformers
     tracking_uri = os.environ.get(
         "MLFLOW_TRACKING_URI",
         "sqlite:///" + (PROJECT_ROOT / "mlflow.db").as_posix()
     )
     mlflow.set_tracking_uri(tracking_uri)
-    mlflow.set_experiment("Trois_Transformers")
+    mlflow.set_experiment("Quatre_Transformers_M1")
 
     with FileLock(str(CHECKPOINT_REPRISE) + ".lock", timeout=0):
         checkpoint = None
@@ -247,13 +246,16 @@ def main():
             run_id = progression["run_id"]
 
             if (
-                progression["epoch"] >= progression["parametres"]["epochs"]
+                (
+                    progression["epoch"] >= progression["parametres"]["epochs"]
+                    or progression.get("early_stopped", False)
+                )
                 and client.get_run(run_id).info.status == "FINISHED"
             ):
                 print(f"Entraînement déjà terminé | Run MLflow : {run_id}")
                 return
 
-        with mlflow.start_run(run_id=run_id, run_name="short_medium_long"):
+        with mlflow.start_run(run_id=run_id, run_name="short_medium_long_extra_long"):
             entrainement(checkpoint, client)
 
 
@@ -269,7 +271,7 @@ def entrainement(checkpoint, client):
         "cuda" if torch.cuda.is_available() else "cpu"
     )
 
-    with DATA_PATH.open("rb") as fichier:
+    with M1_DATA_PATH.open("rb") as fichier:
         dataset_sha256 = hashlib.file_digest(fichier, "sha256").hexdigest()
 
     parametres = {
@@ -286,11 +288,9 @@ def entrainement(checkpoint, client):
         "seed": 42,
         "window": 50,
         "n_features": 33,
-        "horizon_short": HORIZONS["short"],
-        "horizon_medium": HORIZONS["medium"],
-        "horizon_long": HORIZONS["long"],
+        **{f"horizon_{nom}": horizon for nom, horizon in HORIZONS.items()},
         "device": str(device),
-        "dataset": str(DATA_PATH),
+        "dataset": str(M1_DATA_PATH),
         "dataset_sha256": dataset_sha256
     }
 
@@ -301,7 +301,7 @@ def entrainement(checkpoint, client):
 
     # Lier le run au fichier de métadonnées DVC, s'il existe.
     # Ce fichier décrit la version enregistrée par DVC.
-    dvc_metadata = DATA_PATH.with_name(DATA_PATH.name + ".dvc")
+    dvc_metadata = M1_DATA_PATH.with_name(M1_DATA_PATH.name + ".dvc")
     if dvc_metadata.is_file():
         mlflow.log_artifact(str(dvc_metadata), artifact_path="data_version")
 
@@ -317,7 +317,7 @@ def entrainement(checkpoint, client):
     # B. Charger les données
     # --------------------------------------------------------
 
-    train, validation, test = charger_datasets()
+    train, validation, test = charger_datasets_m1()
 
     mlflow.log_params({
         "train_windows": len(train),
@@ -342,16 +342,12 @@ def entrainement(checkpoint, client):
     # C. Initialiser les Transformers
     # --------------------------------------------------------
 
-    model = TroisTransformers().to(device)
+    model = QuatreTransformers().to(device)
 
-    transformers = {
-        "short": model.short,
-        "medium": model.medium,
-        "long": model.long
-    }
+    transformers = {nom: getattr(model, nom) for nom in HORIZONS}
 
     # --------------------------------------------------------
-    # D. Trois optimiseurs indépendants
+    # D. Quatre optimiseurs indépendants
     # --------------------------------------------------------
 
     optimizers = {
@@ -371,11 +367,7 @@ def entrainement(checkpoint, client):
     )
 
     # Meilleure MAE de validation par Transformer
-    meilleurs_scores = {
-        "short": float("inf"),
-        "medium": float("inf"),
-        "long": float("inf")
-    }
+    meilleurs_scores = {nom: float("inf") for nom in HORIZONS}
 
     progression = {
         "parametres": parametres,
@@ -384,6 +376,8 @@ def entrainement(checkpoint, client):
         "step": 0,
         "train": None,
         "meilleurs_scores": meilleurs_scores,
+        "epochs_sans_amelioration": 0,
+        "early_stopped": False,
         "metriques": None
     }
 
@@ -409,27 +403,21 @@ def entrainement(checkpoint, client):
     print("Learning rate :", LEARNING_RATE)
     print("Loss : HuberLoss")
     print("Normalisation : NON")
-    print("Optimiseurs : 3 Adam indépendants")
+    print("Optimiseurs : 4 Adam indépendants")
 
     # ========================================================
     # F. BOUCLE DES EPOCHS
     # ========================================================
 
     for epoch in range(progression["epoch"], EPOCHS):
+        if progression.get("early_stopped", False):
+            break
 
         model.train()
 
-        pertes = {
-            "short": 0.0,
-            "medium": 0.0,
-            "long": 0.0
-        }
+        pertes = {nom: 0.0 for nom in HORIZONS}
 
-        erreurs_train = {
-            "short": 0.0,
-            "medium": 0.0,
-            "long": 0.0
-        }
+        erreurs_train = {nom: 0.0 for nom in HORIZONS}
 
         total_exemples = 0
         nombre_batches = 0
@@ -477,7 +465,7 @@ def entrainement(checkpoint, client):
             }
 
             # ------------------------------------------------
-            # H. Trois backpropagations indépendantes
+            # H. Quatre backpropagations indépendantes
             # ------------------------------------------------
 
             metriques_batch = {}
@@ -506,20 +494,19 @@ def entrainement(checkpoint, client):
             progression["train"] = (
                 pertes, erreurs_train, total_exemples, nombre_batches
             )
-            enregistrer_step(
-                progression, model, optimizers, device, client,
-                progression["step"], metriques_batch
-            )
+            if progression["step"] % CHECKPOINT_EVERY_BATCHES == 0:
+                enregistrer_step(
+                    progression, model, optimizers, device, client,
+                    progression["step"], metriques_batch
+                )
 
             # Affichage de la progression
             if nombre_batches % 100 == 0:
 
-                print(
-                    f"Batch {nombre_batches} | "
-                    f"Short : {pertes['short'] / total_exemples:.4f} | "
-                    f"Medium : {pertes['medium'] / total_exemples:.4f} | "
-                    f"Long : {pertes['long'] / total_exemples:.4f}"
+                pertes_formatees = " | ".join(
+                    f"{nom} : {pertes[nom] / total_exemples:.4f}" for nom in HORIZONS
                 )
+                print(f"Batch {nombre_batches} | {pertes_formatees}")
 
         if total_exemples == 0:
             raise ValueError("Aucun batch d'entraînement")
@@ -562,6 +549,7 @@ def entrainement(checkpoint, client):
 
         print("\n=== VALIDATION ===")
 
+        amelioration = False
         for nom, mae in scores_validation.items():
 
             if not math.isfinite(mae):
@@ -577,6 +565,7 @@ def entrainement(checkpoint, client):
             if mae < meilleurs_scores[nom]:
 
                 meilleurs_scores[nom] = mae
+                amelioration = True
 
                 checkpoint_path = (
                     CHECKPOINT_DIR
@@ -603,7 +592,15 @@ def entrainement(checkpoint, client):
                     f"{checkpoint_path}"
                 )
 
-        if epoch + 1 == EPOCHS:
+        sans_amelioration = (
+            0 if amelioration else progression.get("epochs_sans_amelioration", 0) + 1
+        )
+        progression["epochs_sans_amelioration"] = sans_amelioration
+        progression["early_stopped"] = sans_amelioration >= EARLY_STOPPING_PATIENCE
+        metriques_epoch["epochs_sans_amelioration"] = sans_amelioration
+        print(f"Époques sans amélioration : {sans_amelioration}/{EARLY_STOPPING_PATIENCE}")
+
+        if epoch + 1 == EPOCHS or progression["early_stopped"]:
             metriques_epoch.update({
                 f"best_val_mae_{nom}": score
                 for nom, score in meilleurs_scores.items()
@@ -615,6 +612,9 @@ def entrainement(checkpoint, client):
             progression, model, optimizers, device, client,
             epoch + 1, metriques_epoch
         )
+        if progression["early_stopped"]:
+            print(f"Arrêt anticipé après l'époque {epoch + 1}.")
+            break
 
     # ========================================================
     # L. FIN DE L'ENTRAÎNEMENT
@@ -645,7 +645,7 @@ def entrainement(checkpoint, client):
 
     mlflow.log_artifact(str(METRICS_PATH), artifact_path="metrics")
 
-    # Envoyer les trois meilleurs checkpoints (pas un fichier par epoch).
+    # Envoyer les quatre meilleurs checkpoints (pas un fichier par epoch).
     for nom in HORIZONS:
         checkpoint_path = CHECKPOINT_DIR / f"transformer_{nom}_best.pt"
         mlflow.log_artifact(str(checkpoint_path), artifact_path="checkpoints")

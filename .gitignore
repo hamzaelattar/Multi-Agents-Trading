@@ -38,3 +38,7 @@ Training/backtest*.csv
 
 dvc_storage/
 /Transformer_SAC/checkpoints/
+/Transformer_SAC/metrics_transformers.json
+/Transformer_SAC/metrics_transformers_m1_60.json
+/checkpoints_sac/
+/results_sac/

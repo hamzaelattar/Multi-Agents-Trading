@@ -1,7 +1,11 @@
 
+from pathlib import Path
+
 import torch
 import torch.nn as nn
 from .TransformerArchitecture import TransformerArchitecture
+
+M1_CHECKPOINT_DIR = Path(__file__).resolve().parent / 'checkpoints' / 'm1_60'
 
 class TroisTransformers(nn.Module):
 
@@ -42,10 +46,21 @@ class TroisTransformers(nn.Module):
         }
 
 
+class QuatreTransformers(TroisTransformers):
+    def __init__(self):
+        super().__init__()
+        self.extra_long = TransformerArchitecture()
+
+    def forward(self, x):
+        sorties = super().forward(x)
+        sorties["h_extra_long"], sorties["pred_extra_long"] = self.extra_long(x)
+        return sorties
+
+
 if __name__ == "__main__":
 
-    # Initialiser les trois Transformers
-    model = TroisTransformers()
+    # Initialiser les quatre Transformers
+    model = QuatreTransformers()
     model.eval()
 
     # 2 exemples fictifs de 50 bougies avec 33 features

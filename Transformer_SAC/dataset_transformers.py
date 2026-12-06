@@ -13,6 +13,7 @@ DATA_PATH = (
     / "Data_binance"
     / "DataBinance2025_2026.csv"
 )
+M1_DATA_PATH = DATA_PATH.with_name("model_33_M1_depuis_2010.csv")
 
 WINDOW = 50
 N_FEATURES = 33
@@ -23,6 +24,8 @@ HORIZONS = {
     "long": 30
 }
 
+
+M1_HORIZONS = {**HORIZONS, 'extra_long': 60}
 
 CSV_COLUMNS = [
     "timestamp",
@@ -69,16 +72,17 @@ FEATURE_COLUMNS = CSV_COLUMNS[2:]
 
 class DatasetTransformers(Dataset):
 
-    def __init__(self, features, close, debut, fin):
+    def __init__(self, features, close, debut, fin, horizons=HORIZONS):
 
         self.features = features
         self.close = close
+        self.horizons = horizons
 
         # Les 50 bougies historiques et les cibles
         # futures doivent rester dans cette période.
         self.indices = np.arange(
             debut + WINDOW - 1,
-            fin - max(HORIZONS.values())
+            fin - max(horizons.values())
         )
 
     def __len__(self):
@@ -98,9 +102,8 @@ class DatasetTransformers(Dataset):
         # Prix futurs réels (Close)
         # Aucun calcul de rendement
         targets = {
-            "short": self.close[t + 5],
-            "medium": self.close[t + 15],
-            "long": self.close[t + 30]
+            nom: self.close[t + horizon]
+            for nom, horizon in self.horizons.items()
         }
 
         return (
@@ -223,5 +226,78 @@ def charger_datasets():
         )
 
     return train, validation, test
+
+
+def charger_datasets_m1(chemin=M1_DATA_PATH):
+    colonnes_m1 = [
+        "symbol", "bar_open_time", "bar_close_time", "available_at",
+        *FEATURE_COLUMNS, "timeframe",
+    ]
+    if pd.read_csv(chemin, nrows=0).columns.tolist() != colonnes_m1:
+        raise ValueError("Les colonnes du CSV ne correspondent pas au format M1 attendu.")
+
+    features_par_bloc = []
+    close_par_bloc = []
+    timestamps_par_bloc = []
+    symboles = set()
+    for bloc in pd.read_csv(
+        chemin,
+        usecols=["symbol", "bar_open_time", "timeframe", *FEATURE_COLUMNS],
+        dtype={nom: np.float32 for nom in FEATURE_COLUMNS if nom != "close"},
+        chunksize=250_000,
+    ):
+        if not bloc["timeframe"].eq("M1").all() or bloc["symbol"].isna().any():
+            raise ValueError("Chaque ligne doit contenir un symbole et une bougie M1.")
+        symboles.update(bloc["symbol"].unique())
+        timestamps = pd.to_datetime(
+            bloc["bar_open_time"], format="%Y-%m-%d %H:%M:%S.%fZ", utc=True
+        )
+        if timestamps.isna().any():
+            raise ValueError("Des timestamps M1 sont manquants.")
+        timestamps_par_bloc.append(timestamps.to_numpy(dtype="datetime64[ns]").view(np.int64))
+        close_par_bloc.append(bloc["close"].to_numpy(dtype=np.float64, copy=True))
+        features_par_bloc.append(
+            bloc[FEATURE_COLUMNS].to_numpy(dtype=np.float32, copy=True)
+        )
+
+    if len(symboles) != 1:
+        raise ValueError("Le CSV M1 doit contenir exactement un symbole.")
+    features = np.concatenate(features_par_bloc)
+    features_par_bloc.clear()
+    close = np.concatenate(close_par_bloc)
+    timestamps = np.concatenate(timestamps_par_bloc)
+    ecarts = np.diff(timestamps)
+    minute_ns = 60_000_000_000
+    if np.any(ecarts <= 0) or np.any(timestamps % minute_ns):
+        raise ValueError("Les timestamps doivent être uniques, triés et alignés à la minute.")
+
+    lignes_invalides = ~np.isfinite(features).all(axis=1)
+    close_valide = np.isfinite(close) & (close > 0)
+    lignes_invalides |= ~close_valide
+    invalides_cumules = np.empty(len(close) + 1, dtype=np.int64)
+    invalides_cumules[0] = 0
+    np.cumsum(lignes_invalides, out=invalides_cumules[1:])
+
+    fin_train = int(len(close) * 0.70)
+    fin_validation = int(len(close) * 0.80)
+    datasets = []
+    horizon_max = max(M1_HORIZONS.values())
+    for debut, fin in ((0, fin_train), (fin_train, fin_validation), (fin_validation, len(close))):
+        dataset = DatasetTransformers(features, close, debut, fin, horizons=M1_HORIZONS)
+        indices = dataset.indices
+        debut_fenetre = indices - WINDOW + 1
+        historique_valide = invalides_cumules[indices + 1] == invalides_cumules[debut_fenetre]
+        duree = timestamps[indices + horizon_max] - timestamps[debut_fenetre]
+        continu = duree == (WINDOW - 1 + horizon_max) * minute_ns
+        cibles_valides = np.logical_and.reduce([
+            close_valide[indices + horizon] for horizon in M1_HORIZONS.values()
+        ])
+        dataset.indices = indices[historique_valide & continu & cibles_valides]
+        if not len(dataset):
+            raise ValueError("Une période ne contient aucune fenêtre M1 exploitable.")
+        datasets.append(dataset)
+
+    print(f"Bougies M1 lues : {len(close):,} | Bougies incomplètes ou invalides : {lignes_invalides.sum():,}")
+    return tuple(datasets)
 
 
