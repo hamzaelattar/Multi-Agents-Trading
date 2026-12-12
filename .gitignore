@@ -5,6 +5,7 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.ipynb_checkpoints/
 
 # Environnements locaux
 .venv/
@@ -12,6 +13,11 @@ venv/
 .env
 .env.*
 !.env.example
+
+# Fichiers système
+Thumbs.db
+Desktop.ini
+.DS_Store
 
 # MLflow
 mlruns/
@@ -42,3 +48,6 @@ dvc_storage/
 /Transformer_SAC/metrics_transformers_m1_60.json
 /checkpoints_sac/
 /results_sac/
+
+# Compilation locale JForex
+/pipelinebigdata/bronze/jforex/**/*.class

@@ -25,13 +25,15 @@ class FusionTransformers(nn.Module):
         pretrained=True,
         freeze_transformers=True,
         inclure_horizon_60=False,
+        checkpoint_dir=None,
     ):
         super().__init__()
 
         self.freeze_transformers = freeze_transformers
 
         self.noms = (*NOMS, "extra_long") if inclure_horizon_60 else NOMS
-        self.checkpoint_dir = M1_CHECKPOINT_DIR if inclure_horizon_60 else CHECKPOINT_DIR
+        dossier_par_defaut = M1_CHECKPOINT_DIR if inclure_horizon_60 else CHECKPOINT_DIR
+        self.checkpoint_dir = Path(checkpoint_dir) if checkpoint_dir is not None else dossier_par_defaut
         self.transformers = QuatreTransformers() if inclure_horizon_60 else TroisTransformers()
 
         if pretrained:
