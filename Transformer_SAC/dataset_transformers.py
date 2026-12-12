@@ -293,10 +293,12 @@ def charger_datasets_m1(chemin=M1_DATA_PATH):
             close_valide[indices + horizon] for horizon in M1_HORIZONS.values()
         ])
         dataset.indices = indices[historique_valide & continu & cibles_valides]
+        dataset.bar_open_times_ns = timestamps
         if not len(dataset):
             raise ValueError("Une période ne contient aucune fenêtre M1 exploitable.")
         datasets.append(dataset)
 
+    datasets[-1].timestamps_ns = timestamps[datasets[-1].indices]
     print(f"Bougies M1 lues : {len(close):,} | Bougies incomplètes ou invalides : {lignes_invalides.sum():,}")
     return tuple(datasets)
 

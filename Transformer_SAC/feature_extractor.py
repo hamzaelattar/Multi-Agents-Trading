@@ -9,7 +9,7 @@ from .deepsets import DeepSetsPositions
 
 class TradingFeatureExtractor(BaseFeaturesExtractor):
 
-    def __init__(self, observation_space: spaces.Dict, inclure_horizon_60=False):
+    def __init__(self, observation_space: spaces.Dict, inclure_horizon_60=False, checkpoint_dir=None):
 
         super().__init__(
             observation_space,
@@ -19,6 +19,7 @@ class TradingFeatureExtractor(BaseFeaturesExtractor):
         self.fusion = FusionTransformers(
             freeze_transformers=True,
             inclure_horizon_60=inclure_horizon_60,
+            checkpoint_dir=checkpoint_dir,
         )
 
         self.deepsets = DeepSetsPositions()

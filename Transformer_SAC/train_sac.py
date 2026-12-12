@@ -13,15 +13,19 @@ import stable_baselines3
 
 from pathlib import Path
 from filelock import FileLock
-
+# soft actor critic (SAC) algorithm for deep reinforcement learning
 from stable_baselines3 import SAC
 from stable_baselines3.common.callbacks import BaseCallback
 
 from .environment import TradingEnvSAC
 from .feature_extractor import TradingFeatureExtractor
 from .dataset_transformers import (
-    DATA_PATH, HORIZONS, M1_DATA_PATH, charger_datasets, charger_datasets_m1,
+    DATA_PATH, HORIZONS, M1_DATA_PATH, M1_HORIZONS, charger_datasets, charger_datasets_m1,
 )
+
+
+from .transformers import M1_CHECKPOINT_DIR
+from .telemetrie_sac import decision, enregistrer_decisions, statistiques
 
 
 EPISODE_STEPS = 8192
@@ -34,6 +38,7 @@ LEARNING_RATE = 3e-4
 GAMMA = 0.99
 TAU = 0.005
 LOG_FREQ = 512
+DECISIONS_ARTIFACT_FREQ = 32_768
 EVAL_FREQ = 200_000
 N_VALIDATION_BLOCKS = 8
 SEED = 42
@@ -213,6 +218,7 @@ def creer_env(dataset, entrainement=False, m1=False):
 
         env = TradingEnvSAC(**parametres)
 
+    env.bar_open_times_ns = getattr(dataset, "bar_open_times_ns", None)
     env.intervalles_m1 = intervalles
     env.data_path = M1_DATA_PATH if m1 else DATA_PATH
     return env
@@ -295,7 +301,23 @@ class SACWithMLflow(SAC):
                 )
 
 
-def creer_agent_sac(env_train):
+def conserver_transformers_m1(save_path):
+    dossier = save_path / "transformers"
+    dossier.mkdir(parents=True)
+    params = {}
+    with FileLock(str(M1_CHECKPOINT_DIR / "transformers_dernier.pt.lock"), timeout=0):
+        for nom, horizon in M1_HORIZONS.items():
+            source = M1_CHECKPOINT_DIR / f"transformer_{nom}_best.pt"
+            checkpoint = torch.load(source, map_location="cpu", weights_only=True)
+            if checkpoint["horizon"] != horizon:
+                raise ValueError(f"Horizon incompatible : {source}")
+            shutil.copyfile(source, dossier / source.name)
+            params[f"transformer_{nom}_epoch"] = checkpoint["epoch"]
+    mlflow.log_params(params)
+    return dossier
+
+
+def creer_agent_sac(env_train, checkpoint_dir=None):
 
     model = SACWithMLflow(
         policy="MultiInputPolicy",
@@ -304,6 +326,7 @@ def creer_agent_sac(env_train):
             **policy_kwargs,
             "features_extractor_kwargs": {
                 "inclure_horizon_60": getattr(env_train, "data_path", DATA_PATH) == M1_DATA_PATH,
+                "checkpoint_dir": str(checkpoint_dir) if checkpoint_dir is not None else None,
             },
         },
 
@@ -369,12 +392,14 @@ def enregistrer_parametres(model, env_train):
     })
 
 
-def evaluer_agent(model, env):
+def evaluer_agent(model, env, decisions=None):
 
     observation, _ = env.reset()
 
     done = False
     total_reward = 0.0
+    sommet = env.capital_initial
+    drawdown_max = 0.0
 
     while not done:
 
@@ -388,6 +413,10 @@ def evaluer_agent(model, env):
         )
 
         total_reward += reward
+        sommet = max(sommet, info["equity"])
+        drawdown_max = max(drawdown_max, 1 - info["equity"] / sommet)
+        if decisions is not None:
+            decisions.append(decision(env, info, reward))
 
         done = terminated or truncated
 
@@ -401,7 +430,8 @@ def evaluer_agent(model, env):
         "total_reward": total_reward,
         "equity_finale": equity_finale,
         "rendement": rendement,
-        "n_transactions": info["n_transactions"]
+        "n_transactions": info["n_transactions"],
+        "drawdown_max": drawdown_max,
     }
 
 
@@ -461,7 +491,7 @@ def creer_blocs_validation(
     return blocs
 
 
-def evaluer_validation(model, env_val, blocs):
+def evaluer_validation(model, env_val, blocs, decisions=None):
 
     resultats = []
 
@@ -470,16 +500,17 @@ def evaluer_validation(model, env_val, blocs):
 
     try:
 
-        for debut_bloc, fin_bloc in blocs:
+        for bloc, (debut_bloc, fin_bloc) in enumerate(blocs, start=1):
+            decisions_bloc = [] if decisions is not None else None
 
             env_val.debut = debut_bloc
             env_val.fin = fin_bloc
 
-            resultat = evaluer_agent(
-                model,
-                env_val
-            )
-
+            resultat = evaluer_agent(model, env_val, decisions=decisions_bloc)
+            if decisions_bloc is not None:
+                for ordre in decisions_bloc:
+                    ordre["bloc"] = bloc
+                decisions.extend(decisions_bloc)
             resultats.append(resultat)
 
     finally:
@@ -501,6 +532,7 @@ def evaluer_validation(model, env_val, blocs):
             r["rendement"] for r in resultats
         ])),
 
+        "drawdown_max": max(r["drawdown_max"] for r in resultats),
         "n_transactions": int(sum(
             r["n_transactions"] for r in resultats
         ))
@@ -539,14 +571,34 @@ class ValidationCallback(BaseCallback):
         self.best_rendement = -float("inf")
 
         self.derniere_validation = -1
+        self.decisions_train = []
+        self.debut_fenetre_train = 0
+
+    def _on_training_start(self):
+        self.dossier_train = f"train_decisions/depuis_{self.num_timesteps:012d}"
+
+    def consigner_fenetre_train(self):
+        fenetre = self.decisions_train[self.debut_fenetre_train:]
+        mlflow.log_metrics({
+            f"train_decision_{cle}": valeur for cle, valeur in statistiques(fenetre).items()
+        }, step=self.num_timesteps)
+        self.debut_fenetre_train = len(self.decisions_train)
+
+    def publier_decisions_train(self):
+        if self.decisions_train:
+            debut = self.decisions_train[0]["step"]
+            fin = self.decisions_train[-1]["step"]
+            enregistrer_decisions(self.decisions_train, self.dossier_train, f"{debut:012d}_{fin:012d}")
+            self.decisions_train.clear()
+            self.debut_fenetre_train = 0
 
     def valider(self):
 
+        decisions_val = []
         resultats = evaluer_validation(
-            self.model,
-            self.env_val,
-            self.blocs_validation
+            self.model, self.env_val, self.blocs_validation, decisions=decisions_val
         )
+        enregistrer_decisions(decisions_val, "validation_decisions", f"step_{self.num_timesteps:012d}")
 
         rendement = resultats["rendement"]
 
@@ -555,7 +607,9 @@ class ValidationCallback(BaseCallback):
             "val_reward": resultats["total_reward"],
             "val_equity": resultats["equity_finale"],
             "val_rendement": rendement,
-            "val_transactions": resultats["n_transactions"]
+            "val_transactions": resultats["n_transactions"],
+            "val_drawdown_max": resultats["drawdown_max"],
+            **{f"val_decision_{cle}": valeur for cle, valeur in statistiques(decisions_val).items()},
 
         }, step=self.num_timesteps)
 
@@ -579,7 +633,17 @@ class ValidationCallback(BaseCallback):
         self.derniere_validation = self.num_timesteps
 
     def _on_step(self):
-
+        env = self.training_env.envs[0].unwrapped
+        info = self.locals["infos"][0]
+        ligne = decision(env, info, self.locals["rewards"][0])
+        ligne["step"] = self.num_timesteps
+        ligne["episode"] = env.episodes_termines + int(not self.locals["dones"][0])
+        ligne["phase"] = "exploration_initiale" if self.num_timesteps <= self.model.learning_starts else "politique"
+        self.decisions_train.append(ligne)
+        if self.num_timesteps % LOG_FREQ == 0:
+            self.consigner_fenetre_train()
+        if self.num_timesteps % DECISIONS_ARTIFACT_FREQ == 0:
+            self.publier_decisions_train()
         return True
 
     def _on_rollout_start(self):
@@ -594,6 +658,9 @@ class ValidationCallback(BaseCallback):
 
     def _on_training_end(self):
 
+        if len(self.decisions_train) > self.debut_fenetre_train:
+            self.consigner_fenetre_train()
+        self.publier_decisions_train()
         if self.derniere_validation != self.num_timesteps:
 
             self.valider()
@@ -768,8 +835,10 @@ class CheckpointCallback(BaseCallback):
 
     def _on_rollout_start(self):
 
+        premier_checkpoint = self.dernier_timestep < 0 and self.num_timesteps > 0
         if (
-            self.env_train.episodes_termines - self.derniers_episodes
+            premier_checkpoint
+            or self.env_train.episodes_termines - self.derniers_episodes
             >= self.configuration["checkpoint_every"]
         ):
             self.sauvegarder()
@@ -897,12 +966,15 @@ def terminer_entrainement(model, save_path):
     print("\nENTRAINEMENT TERMINÉ")
 
 
-def tester_meilleur_modele(env_test, save_path, device):
-    blocs = creer_blocs_validation(env_test, nombre_blocs=8, taille_bloc=512)
+def tester_meilleur_modele(env_test, save_path, device, nombre_blocs=8, taille_bloc=512):
+    blocs = creer_blocs_validation(env_test, nombre_blocs=nombre_blocs, taille_bloc=taille_bloc)
     model = SACWithMLflow.load(
         str(save_path / "best_sac.zip"), device=device, buffer_size=1
     )
-    resultat = evaluer_validation(model, env_test, blocs)
+    decisions_test = []
+    resultat = evaluer_validation(model, env_test, blocs, decisions=decisions_test)
+    resultat["diagnostic_actions"] = statistiques(decisions_test)
+    enregistrer_decisions(decisions_test, "test", "decisions")
     resultat["achat_conservation"] = float(np.mean([
         env_test.close_prices[fin - 1]
         / (env_test.open_prices[debut + 1] * (1 + env_test.slippage) * (1 + env_test.frais))
@@ -910,7 +982,7 @@ def tester_meilleur_modele(env_test, save_path, device):
         for debut, fin in blocs
     ]))
     resultat["blocs"] = [{"debut": debut, "fin_exclue": fin} for debut, fin in blocs]
-    resultat["decisions"] = sum(fin - debut - 1 for debut, fin in blocs)
+    resultat["decisions"] = len(decisions_test)
     contenu = json.dumps(resultat, indent=2)
     rapport = save_path / "metrics_test.json"
     rapport.write_text(contenu + "\n", encoding="utf-8")
@@ -920,6 +992,8 @@ def tester_meilleur_modele(env_test, save_path, device):
         "test_achat_conservation": resultat["achat_conservation"],
         "test_equity": resultat["equity_finale"],
         "test_transactions": resultat["n_transactions"],
+        "test_drawdown_max": resultat["drawdown_max"],
+        **{f"test_decision_{cle}": valeur for cle, valeur in resultat["diagnostic_actions"].items()},
     })
     print("\n=== TEST ===")
     print(contenu)
@@ -934,6 +1008,9 @@ def entrainer_agent(
     taille_bloc_validation=EPISODE_STEPS,
     checkpoint_every=CHECKPOINT_EVERY,
     env_test=None,
+    epochs=None,
+    nombre_blocs_test=8,
+    taille_bloc_test=512,
 ):
 
     if total_timesteps is None:
@@ -947,7 +1024,11 @@ def entrainer_agent(
 
     with mlflow.start_run() as run:
 
-        model = creer_agent_sac(env_train)
+        save_path = CHECKPOINT_ROOT / run.info.run_id
+        dossier_transformers = None
+        if getattr(env_train, "data_path", DATA_PATH) == M1_DATA_PATH:
+            dossier_transformers = conserver_transformers_m1(save_path)
+        model = creer_agent_sac(env_train, checkpoint_dir=dossier_transformers)
         enregistrer_parametres(model, env_train)
 
         configuration = {
@@ -956,14 +1037,16 @@ def entrainer_agent(
             "eval_freq": eval_freq,
             "nombre_blocs_validation": nombre_blocs_validation,
             "taille_bloc_validation": taille_bloc_validation,
-            "checkpoint_every": checkpoint_every
+            "checkpoint_every": checkpoint_every,
+            "nombre_blocs_test": nombre_blocs_test,
+            "taille_bloc_test": taille_bloc_test,
+            **({"epochs": epochs} if epochs is not None else {}),
         }
 
         mlflow.log_params({
             k: v for k, v in configuration.items() if k != "run_id"
         })
 
-        save_path = CHECKPOINT_ROOT / run.info.run_id
         validation, checkpoint = creer_callbacks(
             env_train, env_val, save_path, configuration
         )
@@ -971,19 +1054,24 @@ def entrainer_agent(
         print("Run MLflow :", run.info.run_id)
         print("Dossier :", save_path)
 
-        try:
-            model.learn(
-                total_timesteps=total_timesteps,
-                callback=[validation, checkpoint]
-            )
-        except KeyboardInterrupt:
-            print("\nEntraînement interrompu. Reprendre depuis le dernier checkpoint complet.")
-            print("Run MLflow :", run.info.run_id)
-            raise
+        with FileLock(str(save_path / ".run.lock"), timeout=0):
+            try:
+                model.learn(
+                    total_timesteps=total_timesteps,
+                    callback=[validation, checkpoint]
+                )
+            except KeyboardInterrupt:
+                print("\nEntraînement interrompu. Reprendre depuis le dernier checkpoint complet.")
+                print("Run MLflow :", run.info.run_id)
+                raise
 
-        terminer_entrainement(model, save_path)
-        if env_test is not None:
-            tester_meilleur_modele(env_test, save_path, model.device)
+            terminer_entrainement(model, save_path)
+            if env_test is not None:
+                tester_meilleur_modele(
+                    env_test, save_path, model.device,
+                    nombre_blocs=configuration.get("nombre_blocs_test", 8),
+                    taille_bloc=configuration.get("taille_bloc_test", 512),
+                )
 
     return model
 
@@ -994,55 +1082,60 @@ def reprendre_entrainement(env_train, env_val, run_id, env_test=None):
         raise ValueError("Indique uniquement l'identifiant du run MLflow.")
 
     save_path = CHECKPOINT_ROOT / run_id
-    model, etat, chemin = charger_checkpoint(env_train, save_path)
-    configuration = etat["configuration"]
+    with FileLock(str(save_path / ".run.lock"), timeout=0):
+        model, etat, chemin = charger_checkpoint(env_train, save_path)
+        configuration = etat["configuration"]
 
-    validation, checkpoint = creer_callbacks(
-        env_train, env_val, save_path, configuration
-    )
+        validation, checkpoint = creer_callbacks(
+            env_train, env_val, save_path, configuration
+        )
 
-    validation.best_rendement = etat["best_rendement"]
-    validation.derniere_validation = etat["derniere_validation"]
-    validation.blocs_validation = etat["blocs_validation"]
-    checkpoint.derniers_episodes = env_train.episodes_termines
-    checkpoint.dernier_timestep = model.num_timesteps
+        validation.best_rendement = etat["best_rendement"]
+        validation.derniere_validation = etat["derniere_validation"]
+        validation.blocs_validation = etat["blocs_validation"]
+        checkpoint.derniers_episodes = env_train.episodes_termines
+        checkpoint.dernier_timestep = model.num_timesteps
 
-    meilleur = save_path / "best_sac.zip"
-    if (chemin / "best_sac.zip").is_file():
-        temporaire = save_path / "best_sac.restore.zip"
-        shutil.copyfile(chemin / "best_sac.zip", temporaire)
-        os.replace(temporaire, meilleur)
-    elif meilleur.exists():
-        meilleur.unlink()
+        meilleur = save_path / "best_sac.zip"
+        if (chemin / "best_sac.zip").is_file():
+            temporaire = save_path / "best_sac.restore.zip"
+            shutil.copyfile(chemin / "best_sac.zip", temporaire)
+            os.replace(temporaire, meilleur)
+        elif meilleur.exists():
+            meilleur.unlink()
 
-    for ancien in lister_checkpoints(save_path):
-        if int(ancien.name.removeprefix("checkpoint_")) > model.num_timesteps:
-            ancien.rename(ancien.with_name("invalide_" + ancien.name + "_" + os.urandom(4).hex()))
+        for ancien in lister_checkpoints(save_path):
+            if int(ancien.name.removeprefix("checkpoint_")) > model.num_timesteps:
+                ancien.rename(ancien.with_name("invalide_" + ancien.name + "_" + os.urandom(4).hex()))
 
-    restant = max(0, configuration["total_timesteps"] - model.num_timesteps)
+        restant = max(0, configuration["total_timesteps"] - model.num_timesteps)
 
-    print("Timesteps récupérés :", model.num_timesteps)
-    print("Épisodes terminés :", env_train.episodes_termines)
-    print("Timesteps restants :", restant)
+        print("Timesteps récupérés :", model.num_timesteps)
+        print("Épisodes terminés :", env_train.episodes_termines)
+        print("Timesteps restants :", restant)
 
-    with mlflow.start_run(run_id=run_id):
+        with mlflow.start_run(run_id=run_id):
 
-        restaurer_aleatoire(model, etat["aleatoire"])
+            restaurer_aleatoire(model, etat["aleatoire"])
 
-        if restant > 0:
-            try:
-                model.learn(
-                    total_timesteps=restant,
-                    reset_num_timesteps=False,
-                    callback=[validation, checkpoint]
+            if restant > 0:
+                try:
+                    model.learn(
+                        total_timesteps=restant,
+                        reset_num_timesteps=False,
+                        callback=[validation, checkpoint]
+                    )
+                except KeyboardInterrupt:
+                    print("\nEntraînement interrompu. Dernier checkpoint complet conservé.")
+                    raise
+
+            terminer_entrainement(model, save_path)
+            if env_test is not None:
+                tester_meilleur_modele(
+                    env_test, save_path, model.device,
+                    nombre_blocs=configuration.get("nombre_blocs_test", 8),
+                    taille_bloc=configuration.get("taille_bloc_test", 512),
                 )
-            except KeyboardInterrupt:
-                print("\nEntraînement interrompu. Dernier checkpoint complet conservé.")
-                raise
-
-        terminer_entrainement(model, save_path)
-        if env_test is not None:
-            tester_meilleur_modele(env_test, save_path, model.device)
 
     return model
 
@@ -1053,9 +1146,12 @@ if __name__ == "__main__":
     parser.add_argument("--m1", action="store_true", help="Utiliser le CSV M1 avec test automatique.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--full", action="store_true")
+    mode.add_argument("--epochs", type=int, metavar="N", help="Nombre de passes sur le train M1.")
     mode.add_argument("--resume", metavar="RUN_ID")
     args = parser.parse_args()
 
+    if args.epochs is not None and (not args.m1 or args.epochs < 1):
+        parser.error("--epochs exige --m1 et un entier positif.")
     if args.m1:
         mlflow.set_tracking_uri(os.environ.get(
             "MLFLOW_TRACKING_URI",
@@ -1067,12 +1163,21 @@ if __name__ == "__main__":
     if args.resume:
         model = reprendre_entrainement(env_train, env_val, args.resume, env_test=test_m1)
 
-    elif args.full:
+    elif args.full or args.epochs is not None:
+        epochs = args.epochs or 1
+        options_m1 = dict(
+            nombre_blocs_validation=16,
+            taille_bloc_validation=1024,
+            nombre_blocs_test=32,
+            taille_bloc_test=1024,
+        ) if args.m1 else {}
         model = entrainer_agent(
             env_train,
             env_val,
-            total_timesteps=env_train.total_decisions,
+            total_timesteps=epochs * env_train.total_decisions,
             env_test=test_m1,
+            epochs=epochs,
+            **options_m1,
         )
 
     else:

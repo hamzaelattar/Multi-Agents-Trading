@@ -158,6 +158,7 @@ class TradingEnvSAC(gym.Env):
 
 
         action = float(np.clip(action, -1.0, 1.0))
+        n_transactions_avant = len(self.portfolio["transactions"])
 
         # Sauvegarder l'equity avant l'action
         equity_avant = self.portfolio["equity"]
@@ -355,9 +356,23 @@ class TradingEnvSAC(gym.Env):
         # 10. INFORMATIONS SUPPLEMENTAIRES
         # ==================================================
 
+        transactions = self.portfolio["transactions"]
+        execution = transactions[-1] if len(transactions) > n_transactions_avant else None
+        if execution is not None:
+            statut_action = execution["type"].lower()
+        elif action < 0:
+            statut_action = "vente_sans_position"
+        elif action > 0:
+            statut_action = "achat_sans_cash" if self.portfolio["cash"] <= 0 else "limite_positions"
+        else:
+            statut_action = "attente"
+
         info = {
             "t": self.t,
             "action": action,
+            "statut_action": statut_action,
+            "execution": execution,
+            "prix_ouverture": open_next,
             "cash": self.portfolio["cash"],
             "gold_value": self.portfolio["gold_value"],
             "gold_price": self.portfolio["gold_price"],

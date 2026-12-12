@@ -5,8 +5,11 @@ import json
 import math
 import os
 import time
+from tempfile import TemporaryDirectory
 
 import mlflow
+import numpy as np
+import pandas as pd
 from filelock import FileLock
 from mlflow.entities import Metric
 
@@ -103,7 +106,9 @@ def entrainer_un_transformer(
 def valider(
     model,
     validation_loader,
-    device
+    device,
+    max_batches=None,
+    erreurs_par_bougie=None,
 ):
 
     model.eval()
@@ -117,8 +122,8 @@ def valider(
     ):
 
         if (
-            MAX_VAL_BATCHES is not None
-            and batch_index >= MAX_VAL_BATCHES
+            max_batches is not None
+            and batch_index >= max_batches
         ):
             break
 
@@ -138,11 +143,12 @@ def valider(
                 f"pred_{nom}"
             ].squeeze(-1)
 
-            erreur = (
+            ecarts = (
                 prediction - targets[nom]
-            ).abs().sum().item()
-
-            erreurs[nom] += erreur
+            ).abs()
+            if erreurs_par_bougie is not None:
+                erreurs_par_bougie[nom][total_exemples:total_exemples + x.size(0)] = ecarts.cpu().numpy()
+            erreurs[nom] += ecarts.sum().item()
 
         total_exemples += x.size(0)
 
@@ -220,11 +226,84 @@ def enregistrer_step(progression, model, optimizers, device, client, step, valeu
     enregistrer_metriques(client, progression)
 
 
+def enregistrer_erreurs_par_bougie(test, erreurs_par_bougie, graph_objects):
+    donnees = pd.DataFrame({
+        "bar_open_time_utc": pd.to_datetime(test.timestamps_ns, unit="ns", utc=True),
+        **{f"abs_error_usd_{horizon}min": erreurs_par_bougie[nom]
+           for nom, horizon in HORIZONS.items()},
+    })
+    with TemporaryDirectory() as dossier:
+        fichier = Path(dossier) / "erreurs_par_bougie.csv.gz"
+        donnees.to_csv(fichier, index=False)
+        mlflow.log_artifact(str(fichier), artifact_path="test_par_bougie")
+
+    mois_utc = donnees["bar_open_time_utc"].dt.strftime("%Y-%m")
+    for mois, bougies in donnees.groupby(mois_utc, sort=False):
+        figure = graph_objects.Figure()
+        for horizon in HORIZONS.values():
+            figure.add_trace(graph_objects.Scattergl(
+                x=bougies["bar_open_time_utc"],
+                y=bougies[f"abs_error_usd_{horizon}min"],
+                name=f"+{horizon} min",
+                mode="markers",
+                marker={"size": 4},
+                hovertemplate="%{x|%Y-%m-%d %H:%M} UTC<br>Erreur : %{y:.4f} USD",
+            ))
+        figure.update_layout(
+            title=f"XAUUSD M1 · Erreur absolue par bougie · {mois}",
+            xaxis_title="Ouverture de la dernière bougie observée (UTC)",
+            yaxis_title="Erreur absolue (USD)",
+        )
+        mlflow.log_figure(figure, f"test_par_bougie/graphiques/{mois}.html")
+
+
+def tester_meilleurs_transformers():
+    from plotly import graph_objects
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = QuatreTransformers()
+    epochs = {}
+    for nom in HORIZONS:
+        chemin = CHECKPOINT_DIR / f"transformer_{nom}_best.pt"
+        checkpoint = torch.load(chemin, map_location="cpu", weights_only=True)
+        getattr(model, nom).load_state_dict(checkpoint["model_state_dict"])
+        epochs[nom] = checkpoint["epoch"]
+    model.to(device)
+
+    _, _, test = charger_datasets_m1()
+    loader = DataLoader(
+        test, batch_size=256, shuffle=False,
+        pin_memory=device.type == "cuda",
+    )
+    print(f"Test sur {len(test):,} fenêtres | Device : {device}", flush=True)
+    erreurs_par_bougie = {nom: np.empty(len(test), dtype=np.float32) for nom in HORIZONS}
+    scores = valider(model, loader, device, erreurs_par_bougie=erreurs_par_bougie)
+    print("\nHorizon | Époque | MAE Transformer (USD) | MAE dernière clôture (USD)")
+    t = test.indices
+    metriques = {}
+    for nom, horizon in HORIZONS.items():
+        reference = float(abs(test.close[t + horizon] - test.close[t]).mean())
+        metriques[f"test_mae_{nom}"] = scores[nom]
+        metriques[f"test_baseline_mae_{nom}"] = reference
+        print(f"+{horizon:2d} min | {epochs[nom]:6d} | {scores[nom]:.4f} | {reference:.4f}")
+
+    mlflow.log_params({
+        "dataset": str(M1_DATA_PATH),
+        "checkpoint_dir": str(CHECKPOINT_DIR),
+        "test_windows": len(test),
+        **{f"checkpoint_epoch_{nom}": epoch for nom, epoch in epochs.items()},
+    })
+    mlflow.log_metrics(metriques)
+    print("Enregistrement des graphiques par bougie dans MLflow...", flush=True)
+    enregistrer_erreurs_par_bougie(test, erreurs_par_bougie, graph_objects)
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--nouveau", action="store_true", help="Démarrer un nouveau run")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--nouveau", action="store_true", help="Démarrer un nouveau run")
+    mode.add_argument("--test", action="store_true", help="Évaluer les meilleurs checkpoints sur tout le test")
     args = parser.parse_args()
-
     # MLflow : une exécution commune aux quatre Transformers
     tracking_uri = os.environ.get(
         "MLFLOW_TRACKING_URI",
@@ -232,6 +311,13 @@ def main():
     )
     mlflow.set_tracking_uri(tracking_uri)
     mlflow.set_experiment("Quatre_Transformers_M1")
+
+    if args.test:
+        with FileLock(str(CHECKPOINT_REPRISE) + ".lock", timeout=0):
+            with mlflow.start_run(run_name="test_meilleurs_transformers") as run:
+                print("Run MLflow test :", run.info.run_id, flush=True)
+                tester_meilleurs_transformers()
+        return
 
     with FileLock(str(CHECKPOINT_REPRISE) + ".lock", timeout=0):
         checkpoint = None
@@ -544,7 +630,8 @@ def entrainement(checkpoint, client):
         scores_validation = valider(
             model,
             validation_loader,
-            device
+            device,
+            max_batches=MAX_VAL_BATCHES,
         )
 
         print("\n=== VALIDATION ===")
